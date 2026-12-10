@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-마인크래프트 포트 도우미 (웹 화면 버전)
+마인크래프트 포트 도우미 (웹 화면 + 단계별 가이드)
 - 공유기 관리 페이지에 들어가지 않고 버튼으로 포트 열기/닫기
 - 이중 NAT(공유기 2개) 감지, 윈도우 방화벽 허용, 외부 접속 테스트
 - 파이썬 기본 라이브러리만 사용 (추가 설치 필요 없음)
@@ -329,7 +329,7 @@ def get_port(body):
 
 def api_open(body):
     gw, port = need_gw(), get_port(body)
-    save_cfg({"preset": body.get("preset"), "port": port, "proto": body.get("proto")})
+    update_cfg(preset=body.get("preset"), port=port, proto=body.get("proto"))
     logs = []
     for proto in protos_of(body.get("proto", "TCP")):
         try:
@@ -423,8 +423,236 @@ def api_ping(_):
     return {"ok": True}
 
 
+
+# ---------------------------------------------------------------- 단계별 가이드용 기능
+import glob
+import subprocess
+
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+NEW_CONSOLE = 0x00000010 if os.name == "nt" else 0
+
+
+def run_hidden(args, timeout=15, encoding=None):
+    return subprocess.run(args, capture_output=True, text=True, creationflags=NO_WINDOW,
+                          timeout=timeout, encoding=encoding, errors="ignore")
+
+
+def read_props(path):
+    props = {}
+    with open(path, encoding="latin-1") as f:
+        for line in f:
+            s = line.strip()
+            if not s or s[0] in "#!" or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            props[k.strip()] = v.strip()
+    return props
+
+
+def write_props(path, updates):
+    lines = []
+    if os.path.exists(path):
+        with open(path, encoding="latin-1") as f:
+            lines = f.read().splitlines()
+    done, out = set(), []
+    for line in lines:
+        s = line.strip()
+        if s and s[0] not in "#!" and "=" in s:
+            k = s.split("=", 1)[0].strip()
+            if k in updates:
+                out.append(f"{k}={updates[k]}")
+                done.add(k)
+                continue
+        out.append(line)
+    for k, v in updates.items():
+        if k not in done:
+            out.append(f"{k}={v}")
+    with open(path, "w", encoding="latin-1", newline="\n") as f:
+        f.write("\n".join(out) + "\n")
+
+
+def find_jars(folder):
+    jars = [os.path.basename(p) for p in glob.glob(os.path.join(folder, "*.jar"))]
+    jars.sort(key=lambda n: (0 if "paper" in n.lower() else 1, n.lower()))
+    return jars
+
+
+def required_java(jar):
+    m = re.search(r"(?<!\d)1\.(\d+)(?:\.(\d+))?", jar)
+    if not m:
+        return 21, "버전을 알 수 없어 21 이상을 권장"
+    minor, patch = int(m.group(1)), int(m.group(2) or 0)
+    mc = f"1.{minor}" + (f".{patch}" if patch else "")
+    if (minor, patch) >= (20, 5):
+        return 21, mc
+    if minor >= 18:
+        return 17, mc
+    if minor == 17:
+        return 16, mc
+    return 8, mc
+
+
+def java_version():
+    try:
+        r = run_hidden(["java", "-version"])
+    except (OSError, subprocess.SubprocessError):
+        return 0, ""
+    out = ((r.stderr or "") + (r.stdout or "")).strip()
+    m = re.search(r'version "(\d+)(?:\.(\d+))?', out)
+    if not m:
+        return 0, out.splitlines()[0] if out else ""
+    major = int(m.group(1))
+    if major == 1 and m.group(2):
+        major = int(m.group(2))
+    line = next((l for l in out.splitlines() if "version" in l), "")
+    return major, line
+
+
+def update_cfg(**kw):
+    cfg = load_cfg()
+    cfg.update({k: v for k, v in kw.items() if v is not None})
+    save_cfg(cfg)
+
+
+def api_pick_folder(_):
+    if os.name != "nt":
+        return {"path": "", "logs": [("bad", "폴더 선택 창은 윈도우에서만 돼요. 경로를 직접 입력해 주세요.")]}
+    ps = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+          "Add-Type -AssemblyName System.Windows.Forms;"
+          "$f=New-Object System.Windows.Forms.FolderBrowserDialog;"
+          "$f.Description='페이퍼 서버 폴더(paper.jar가 있는 폴더)를 선택하세요';"
+          "$o=New-Object System.Windows.Forms.Form -Property @{TopMost=$true};"
+          "if($f.ShowDialog($o) -eq 'OK'){$f.SelectedPath}")
+    try:
+        r = run_hidden(["powershell", "-NoProfile", "-STA", "-Command", ps], timeout=600, encoding="utf-8")
+        return {"path": (r.stdout or "").strip()}
+    except Exception as e:
+        return {"path": "", "logs": [("bad", f"폴더 선택 창을 열지 못했어요: {e}")]}
+
+
+def api_check_server(body):
+    folder = (body.get("folder") or "").strip().strip('"')
+    port = get_port(body)
+    checks = []
+
+    def add(ok, label, detail="", fix=None, required=True):
+        checks.append({"ok": ok, "label": label, "detail": detail, "fix": fix, "required": required})
+
+    if not folder or not os.path.isdir(folder):
+        add(False, "서버 폴더", "폴더를 찾을 수 없어요. paper.jar가 들어 있는 폴더를 선택해 주세요.")
+        return {"checks": checks, "ok": False, "jar": ""}
+    update_cfg(folder=folder, port=port)
+
+    jars = find_jars(folder)
+    jar = jars[0] if jars else ""
+    if jar:
+        add(True, "서버 파일", jar)
+    else:
+        add(False, "서버 파일", "폴더에 .jar 파일이 없어요. papermc.io에서 Paper를 받아 이 폴더에 넣어 주세요.",
+            fix="download_paper")
+
+    need, mc = required_java(jar) if jar else (21, "")
+    have, line = java_version()
+    if have == 0:
+        add(False, "Java 설치", f"Java를 찾지 못했어요. Java {need} 이상을 설치해 주세요.", fix=f"java:{need}")
+    elif have < need:
+        add(False, "Java 버전", f"설치된 Java {have} → 이 서버({mc})는 Java {need} 이상이 필요해요.", fix=f"java:{need}")
+    else:
+        add(True, "Java 버전", f"Java {have} (필요: {need} 이상)")
+
+    eula = os.path.join(folder, "eula.txt")
+    eula_ok = False
+    if os.path.exists(eula):
+        eula_ok = "eula=true" in open(eula, encoding="latin-1").read().replace(" ", "").lower()
+    add(eula_ok, "EULA 동의", "eula=true 로 되어 있어요." if eula_ok else
+        "마인크래프트 EULA에 동의해야 서버가 켜져요.", fix=None if eula_ok else "eula")
+
+    props_path = os.path.join(folder, "server.properties")
+    props = read_props(props_path) if os.path.exists(props_path) else {}
+    sp = props.get("server-port", "25565")
+    sip = props.get("server-ip", "")
+    if sp == str(port):
+        add(True, "서버 포트", f"server-port={sp}")
+    else:
+        add(False, "서버 포트", f"server.properties는 {sp}번, 열려는 포트는 {port}번이에요.", fix="props")
+    if sip == "":
+        add(True, "server-ip", "비어 있음 (정상)")
+    else:
+        add(False, "server-ip", f"'{sip}'로 되어 있어요. 비워 두지 않으면 접속이 안 될 수 있어요.", fix="props")
+    if props.get("online-mode", "true").lower() == "true":
+        add(True, "정품 인증(online-mode)", "켜짐: 친구도 정품 계정으로 접속해야 해요.", required=False)
+    else:
+        add(None, "정품 인증(online-mode)", "꺼짐: 비정품 접속이 가능하지만 보안에 취약해요.", required=False)
+
+    ok = all(c["ok"] for c in checks if c["required"])
+    return {"checks": checks, "ok": ok, "jar": jar}
+
+
+def api_fix_server(body):
+    folder = (body.get("folder") or "").strip().strip('"')
+    port = get_port(body)
+    what = body.get("what")
+    if not os.path.isdir(folder):
+        raise ValueError("서버 폴더를 찾을 수 없어요.")
+    if what == "eula":
+        if not body.get("agree"):
+            raise ValueError("EULA에 동의해야 설정할 수 있어요.")
+        with open(os.path.join(folder, "eula.txt"), "w", encoding="utf-8") as f:
+            f.write("# https://aka.ms/MinecraftEULA\neula=true\n")
+        return {"logs": [("ok", "eula.txt를 eula=true로 설정했어요.")]}
+    if what == "props":
+        write_props(os.path.join(folder, "server.properties"), {"server-port": port, "server-ip": ""})
+        return {"logs": [("ok", f"server.properties: server-port={port}, server-ip=(비움)으로 고쳤어요.")]}
+    raise ValueError("알 수 없는 수정 항목")
+
+
+def api_check_portmap(body):
+    gw, port = need_gw(), get_port(body)
+    for it in gw.list():
+        if (it.get("NewExternalPort") == str(port) and it.get("NewProtocol", "").upper() == "TCP"):
+            client = it.get("NewInternalClient", "")
+            if client == STATE["local_ip"]:
+                return {"ok": True, "logs": [("ok", f"공유기에 {port}/TCP → {client} 등록 확인")]}
+            return {"ok": False, "logs": [("bad", f"{port}/TCP가 다른 PC({client})로 열려 있어요. "
+                                                  "'직접 관리' 탭에서 지운 뒤 다시 열어 주세요.")]}
+    return {"ok": False, "logs": [("bad", f"공유기 목록에 {port}/TCP가 없어요.")]}
+
+
+def api_check_firewall(body):
+    port = get_port(body)
+    if os.name != "nt":
+        return {"ok": True}
+    try:
+        r = run_hidden(["netsh", "advfirewall", "firewall", "show", "rule", f"name=Minecraft TCP {port}"])
+        ok = r.returncode == 0
+    except Exception:
+        ok = False
+    return {"ok": ok, "logs": [("ok", "방화벽 허용 규칙 확인") if ok else
+                               ("bad", "방화벽 허용 규칙이 아직 없어요.")]}
+
+
+def api_start_server(body):
+    folder = (body.get("folder") or "").strip().strip('"')
+    jar = body.get("jar") or ""
+    mem = max(1, min(32, int(body.get("mem") or 4)))
+    if not jar or not os.path.exists(os.path.join(folder, jar)):
+        raise ValueError("서버 파일(.jar)을 찾을 수 없어요. 1단계를 먼저 확인해 주세요.")
+    update_cfg(mem=mem)
+    subprocess.Popen(["java", f"-Xms{mem}G", f"-Xmx{mem}G", "-jar", jar, "nogui"],
+                     cwd=folder, creationflags=NEW_CONSOLE)
+    return {"logs": [("ok", f"서버를 새 창에서 켰어요 (메모리 {mem}GB). 처음 켤 때는 1~2분 걸릴 수 있어요.")]}
+
+
+def api_check_listen(body):
+    port = get_port(body)
+    return {"ok": local_server_running(port)}
+
+
 ROUTES = {"discover": api_discover, "open": api_open, "close": api_close, "list": api_list,
-          "delete": api_delete, "firewall": api_firewall, "test": api_test, "ping": api_ping}
+          "delete": api_delete, "firewall": api_firewall, "test": api_test, "ping": api_ping,
+          "pick_folder": api_pick_folder, "check_server": api_check_server, "fix_server": api_fix_server,
+          "check_portmap": api_check_portmap, "check_firewall": api_check_firewall,
+          "start_server": api_start_server, "check_listen": api_check_listen}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -492,40 +720,73 @@ PAGE = r"""<!DOCTYPE html>
 <style>
 :root{--bg:#14161a;--card:#1d2026;--line:#2b2f37;--text:#e8eaed;--sub:#9aa0aa;--green:#5cc95c;--red:#e5534b;--amber:#e3a63a;--accent:#5cc95c}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 "Malgun Gothic","Apple SD Gothic Neo",system-ui,sans-serif}
-.wrap{max-width:760px;margin:0 auto;padding:24px 18px 40px}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 "Malgun Gothic","Apple SD Gothic Neo",system-ui,sans-serif}
+a{color:#7fd17f}
+.wrap{max-width:780px;margin:0 auto;padding:24px 18px 40px}
 header{display:flex;align-items:center;gap:12px;margin-bottom:18px}
 .logo{width:40px;height:40px;border-radius:8px;background:linear-gradient(#6fbf4a 0 35%,#8b5a2b 35%);box-shadow:inset 0 -4px 0 rgba(0,0,0,.25)}
 h1{font-size:20px;margin:0}
 header p{margin:0;color:var(--sub);font-size:13px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin-bottom:14px}
-.card h2{font-size:13px;color:var(--sub);font-weight:600;margin:0 0 12px;letter-spacing:.02em}
-.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
-.stat{background:#171a1f;border:1px solid var(--line);border-radius:8px;padding:10px 12px}
-.stat span{display:block;font-size:12px;color:var(--sub)}
-.stat b{font-size:15px;font-weight:600;word-break:break-all}
+.card h2{font-size:13px;color:var(--sub);font-weight:600;margin:0 0 12px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.stat{background:#171a1f;border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+.stat>span{display:block;font-size:12px;color:var(--sub)}
+.stat b{font-size:14px;font-weight:600;word-break:break-all}
 .dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--sub);margin-right:6px;vertical-align:1px}
 .dot.ok{background:var(--green);box-shadow:0 0 8px var(--green)}.dot.bad{background:var(--red)}.dot.wait{background:var(--amber);animation:blink 1s infinite}
 @keyframes blink{50%{opacity:.3}}
 .warn{display:none;margin-top:12px;padding:10px 12px;border-radius:8px;background:rgba(229,83,75,.12);border:1px solid rgba(229,83,75,.4);color:#f3b1ac;font-size:13px}
+.tabs{display:flex;gap:6px;margin-bottom:14px}
+.tabs button{flex:1;background:var(--card);border:1px solid var(--line);color:var(--sub);border-radius:10px;padding:10px;font:inherit;font-weight:600;cursor:pointer}
+.tabs button.on{color:var(--text);border-color:var(--accent);background:rgba(92,201,92,.08)}
+.view{display:none}.view.on{display:block}
+/* 단계 */
+.progress{height:6px;background:#262a31;border-radius:3px;overflow:hidden;margin:2px 0 14px}
+.progress i{display:block;height:100%;width:0;background:var(--accent);transition:.4s}
+.step{background:var(--card);border:1px solid var(--line);border-radius:12px;margin-bottom:10px;overflow:hidden}
+.step.cur{border-color:rgba(92,201,92,.6)}
+.head{display:flex;align-items:center;gap:12px;padding:13px 16px;cursor:pointer}
+.num{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-weight:700;background:#2a2e36;color:var(--sub);flex:none}
+.step.ok .num{background:var(--green);color:#0d1a0d}.step.bad .num{background:var(--red);color:#fff}.step.run .num{background:var(--amber);color:#1a1205}
+.head h3{margin:0;font-size:15px;flex:1}
+.head h3 small{display:block;font-weight:400;color:var(--sub);font-size:12px}
+.badge{font-size:12px;padding:2px 9px;border-radius:20px;background:#2a2e36;color:var(--sub);white-space:nowrap}
+.step.ok .badge{background:rgba(92,201,92,.15);color:#9fe39f}.step.bad .badge{background:rgba(229,83,75,.15);color:#f3a39d}.step.run .badge{background:rgba(227,166,58,.15);color:#f0c674}
+.body{display:none;padding:0 16px 16px 56px}
+.step.open .body{display:block}
+.body p{margin:0 0 10px;color:#c9cdd3}
+.msg{margin-top:10px;padding:9px 12px;border-radius:8px;font-size:13px;display:none}
+.msg.ok{display:block;background:rgba(92,201,92,.1);border:1px solid rgba(92,201,92,.35);color:#b7ebb7}
+.msg.bad{display:block;background:rgba(229,83,75,.1);border:1px solid rgba(229,83,75,.35);color:#f3b1ac}
+.msg.run{display:block;background:rgba(227,166,58,.1);border:1px solid rgba(227,166,58,.35);color:#f0d08f}
+.checks{list-style:none;margin:10px 0 0;padding:0}
+.checks li{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px dashed #2a2e36}
+.checks .ic{width:20px;flex:none;text-align:center;font-weight:700}
+.checks .ic.y{color:var(--green)}.checks .ic.n{color:var(--red)}.checks .ic.q{color:var(--amber)}
+.checks .t{flex:1}.checks .t b{display:block;font-size:13px}.checks .t span{color:var(--sub);font-size:12.5px}
+.fixbox{margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.tip{font-size:12.5px;color:var(--sub);margin-top:10px;padding-left:10px;border-left:2px solid var(--line)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+label{color:var(--sub);font-size:13px}
+input,select{background:#171a1f;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:7px 9px;font:inherit}
+input.path{flex:1;min-width:220px}
+input.pnum{width:90px}
+input:disabled,select:disabled{opacity:.6}
+.btn{border:0;border-radius:8px;padding:9px 14px;font:inherit;font-weight:600;cursor:pointer;background:#2a2e36;color:var(--text);transition:.15s}
+.btn:hover{filter:brightness(1.15)}.btn:disabled{opacity:.5;cursor:default}
+.btn.primary{background:var(--accent);color:#0d1a0d}
+.btn.sm{padding:5px 10px;font-size:12.5px;font-weight:500}
+.addr{margin:6px 0 10px;padding:14px;border-radius:10px;background:rgba(92,201,92,.1);border:1px solid rgba(92,201,92,.4);text-align:center}
+.addr b{display:block;font-size:22px;font-family:Consolas,monospace;margin:4px 0}
+/* 직접 관리 */
 .seg{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 .seg button{flex:1;min-width:150px;background:#171a1f;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:10px;cursor:pointer;font:inherit;text-align:left}
 .seg button small{display:block;color:var(--sub);font-size:12px}
 .seg button.on{border-color:var(--accent);background:rgba(92,201,92,.1)}
-.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-label{color:var(--sub);font-size:13px}
-input,select{background:#171a1f;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:7px 9px;font:inherit}
-input{width:100px}
-input:disabled,select:disabled{opacity:.6}
-.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:14px}
-.btn{border:0;border-radius:8px;padding:12px 10px;font:inherit;font-weight:600;cursor:pointer;background:#2a2e36;color:var(--text);transition:.15s}
-.btn:hover{filter:brightness(1.15)}.btn:disabled{opacity:.5;cursor:wait}
-.btn.primary{background:var(--accent);color:#0d1a0d}
-.btn small{display:block;font-weight:400;font-size:11px;opacity:.75}
+.three{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px}
+.three .btn{padding:12px 10px}
 .sub{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
-.sub .btn{padding:8px 12px;font-weight:500;font-size:13px}
-.addr{display:none;margin-top:12px;padding:12px;border-radius:8px;background:rgba(92,201,92,.1);border:1px solid rgba(92,201,92,.4)}
-.addr b{font-size:18px;font-family:Consolas,monospace}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--line)}
 th{color:var(--sub);font-weight:500}
@@ -536,13 +797,13 @@ td .x:hover{color:var(--red);border-color:var(--red)}
 #log div{padding:3px 0;border-bottom:1px dashed #262a31}
 #log .ok{color:#9fe39f}#log .bad{color:#f3a39d}#log .info{color:var(--sub)}
 #log time{color:#666c76;margin-right:8px}
-@media(max-width:560px){.grid,.steps{grid-template-columns:1fr}}
+@media(max-width:620px){.grid{grid-template-columns:repeat(2,1fr)}.three{grid-template-columns:1fr}.body{padding-left:16px}}
 </style></head><body><div class="wrap">
-<header><div class="logo"></div><div><h1>마인크래프트 포트 도우미</h1><p>버튼 세 번으로 친구들이 내 서버에 들어올 수 있게</p></div></header>
+<header><div class="logo"></div><div><h1>마인크래프트 포트 도우미</h1><p>페이퍼 서버를 친구들에게 여는 과정을 하나씩 같이 해요</p></div></header>
 
 <div class="card"><h2>네트워크 상태</h2>
  <div class="grid">
-  <div class="stat"><span>공유기</span><b><i class="dot wait" id="dRouter"></i><span id="router" style="display:inline;color:inherit;font-size:15px">찾는 중...</span></b></div>
+  <div class="stat"><span>공유기</span><b><i class="dot wait" id="dRouter"></i><span id="router">찾는 중...</span></b></div>
   <div class="stat"><span>내 PC IP</span><b id="local">-</b></div>
   <div class="stat"><span>공유기 외부 IP</span><b id="wan">-</b></div>
   <div class="stat"><span>실제 공인 IP</span><b id="pub">-</b></div>
@@ -550,6 +811,74 @@ td .x:hover{color:var(--red);border-color:var(--red)}
  <div class="warn" id="warn"></div>
 </div>
 
+<div class="tabs"><button class="on" data-tab="guide">단계별 가이드</button><button data-tab="manual">직접 관리</button></div>
+
+<!-- ================= 단계별 가이드 ================= -->
+<div class="view on" id="v-guide">
+ <div class="progress"><i id="bar"></i></div>
+
+ <div class="step" data-s="1"><div class="head"><div class="num">1</div><h3>서버 폴더 준비<small>Paper 파일 · Java · EULA · server.properties</small></h3><span class="badge">대기</span></div>
+  <div class="body">
+   <p>페이퍼 서버 파일(paper-xxx.jar)이 들어 있는 폴더를 고르면, 서버가 켜질 준비가 됐는지 하나씩 점검해요.</p>
+   <div class="row"><input class="path" id="folder" placeholder="예: C:\MinecraftServer"><button class="btn" id="pick">찾아보기</button></div>
+   <div class="row"><label>서버 포트</label><input class="pnum" id="gport" type="number" min="1" max="65535" value="25565"><button class="btn primary" id="check1">점검하기</button></div>
+   <ul class="checks" id="checks"></ul>
+   <div class="msg" id="m1"></div>
+  </div></div>
+
+ <div class="step" data-s="2"><div class="head"><div class="num">2</div><h3>공유기 확인<small>UPnP 지원 · 이중 NAT 여부</small></h3><span class="badge">대기</span></div>
+  <div class="body">
+   <p>공유기를 찾아서, 이 프로그램으로 포트를 열 수 있는 환경인지 확인해요.</p>
+   <button class="btn primary" id="go2">공유기 확인</button>
+   <div class="msg" id="m2"></div>
+   <div class="tip" id="tip2" style="display:none"></div>
+  </div></div>
+
+ <div class="step" data-s="3"><div class="head"><div class="num">3</div><h3>포트 열기<small>공유기에 포트포워딩 등록</small></h3><span class="badge">대기</span></div>
+  <div class="body">
+   <p>공유기에 "<b id="p3">25565</b>번 포트로 들어오는 접속은 내 PC로 보내 줘"라고 등록해요.</p>
+   <button class="btn primary" id="go3">포트 열기</button>
+   <div class="msg" id="m3"></div>
+  </div></div>
+
+ <div class="step" data-s="4"><div class="head"><div class="num">4</div><h3>방화벽 허용<small>윈도우 방화벽에 예외 추가</small></h3><span class="badge">대기</span></div>
+  <div class="body">
+   <p>윈도우 방화벽이 친구들의 접속을 막지 않도록 허용 규칙을 추가해요. 누르면 <b>관리자 승인 창</b>이 뜨는데 "예"를 눌러 주세요.</p>
+   <div class="row"><button class="btn primary" id="go4">방화벽 허용</button><button class="btn" id="re4">다시 확인</button></div>
+   <div class="msg" id="m4"></div>
+  </div></div>
+
+ <div class="step" data-s="5"><div class="head"><div class="num">5</div><h3>서버 켜기<small>페이퍼 서버 실행 · 포트 응답 확인</small></h3><span class="badge">대기</span></div>
+  <div class="body">
+   <p>서버를 새 창에서 켜고, 켜질 때까지 기다렸다가 확인해요. 이미 직접 켰다면 "켜져 있는지 확인"을 누르세요.</p>
+   <div class="row"><label>메모리</label><select id="mem"><option>2</option><option>3</option><option selected>4</option><option>6</option><option>8</option></select><label>GB</label>
+    <button class="btn primary" id="go5">서버 시작</button><button class="btn" id="re5">켜져 있는지 확인</button></div>
+   <div class="msg" id="m5"></div>
+   <div class="tip">메모리는 PC 전체 메모리의 절반 이하로 정해 주세요. (16GB PC라면 4~6GB)</div>
+  </div></div>
+
+ <div class="step" data-s="6"><div class="head"><div class="num">6</div><h3>외부 접속 테스트<small>인터넷 밖에서 실제로 들어와 보기</small></h3><span class="badge">대기</span></div>
+  <div class="body">
+   <p>외부 서비스(mcsrvstat.us)가 내 공인 IP로 서버에 접속해 봐요. 친구가 접속하는 것과 같은 방식이에요.</p>
+   <button class="btn primary" id="go6">접속 테스트</button>
+   <div class="msg" id="m6"></div>
+   <div class="tip" id="tip6" style="display:none"></div>
+  </div></div>
+
+ <div class="step" data-s="7"><div class="head"><div class="num">7</div><h3>친구 초대<small>접속 주소 공유</small></h3><span class="badge">대기</span></div>
+  <div class="body">
+   <div class="addr">친구에게 이 주소를 알려 주세요<b id="addr7">-</b><button class="btn primary sm" id="copy7">주소 복사</button></div>
+   <div class="tip">• 마인크래프트 → 멀티플레이 → 서버 추가 → 위 주소 입력<br>
+   • 나는 같은 집 안이라 <b>localhost</b>로 접속하세요. (공인 IP로는 안 들어가질 수 있어요)<br>
+   • 공인 IP는 공유기를 재부팅하면 바뀔 수 있어요. 안 되면 이 화면에서 주소를 다시 확인하세요.<br>
+   • 다음에 서버를 열 때도 이 프로그램을 켜고 "처음부터 점검"을 한 번 눌러 주세요. (PC IP가 바뀌었을 수 있어요)</div>
+  </div></div>
+
+ <div class="row" style="margin-top:6px"><button class="btn" id="restart">처음부터 점검</button></div>
+</div>
+
+<!-- ================= 직접 관리 ================= -->
+<div class="view" id="v-manual">
 <div class="card"><h2>서버 포트</h2>
  <div class="seg" id="seg">
   <button data-p="java">Java 에디션<small>25565 · TCP</small></button>
@@ -557,25 +886,21 @@ td .x:hover{color:var(--red);border-color:var(--red)}
   <button data-p="custom">직접 입력<small>포트·프로토콜 지정</small></button>
  </div>
  <div class="row">
-  <label>포트</label><input id="port" type="number" min="1" max="65535">
+  <label>포트</label><input class="pnum" id="port" type="number" min="1" max="65535">
   <label>프로토콜</label><select id="proto"><option>TCP</option><option>UDP</option><option>TCP+UDP</option></select>
  </div>
- <div class="steps">
-  <button class="btn primary" data-act="open">① 포트 열기<small>공유기에 등록</small></button>
-  <button class="btn primary" data-act="firewall">② 방화벽 허용<small>관리자 승인 필요</small></button>
-  <button class="btn primary" data-act="test">③ 접속 테스트<small>밖에서 들어와 보기</small></button>
+ <div class="three">
+  <button class="btn primary" data-act="open">① 포트 열기</button>
+  <button class="btn primary" data-act="firewall">② 방화벽 허용</button>
+  <button class="btn primary" data-act="test">③ 접속 테스트</button>
  </div>
- <div class="sub">
-  <button class="btn" data-act="close">포트 닫기</button>
-  <button class="btn" id="copy">친구용 주소 복사</button>
- </div>
- <div class="addr" id="addr">친구에게 이 주소를 알려 주세요: <b id="addrText"></b></div>
+ <div class="sub"><button class="btn" data-act="close">포트 닫기</button><button class="btn" id="copy">친구용 주소 복사</button></div>
 </div>
-
 <div class="card"><h2>공유기에 열려 있는 포트</h2>
  <table><thead><tr><th>외부포트</th><th>프로토콜</th><th>내부 IP</th><th>내부포트</th><th>설명</th><th></th></tr></thead>
  <tbody id="list"><tr><td colspan="6" class="empty">-</td></tr></tbody></table>
  <div class="sub"><button class="btn" id="refresh">새로고침</button><button class="btn" id="rediscover">공유기 다시 찾기</button></div>
+</div>
 </div>
 
 <div class="card"><h2>기록</h2><div id="log"></div></div>
@@ -584,27 +909,29 @@ td .x:hover{color:var(--red);border-color:var(--red)}
 const TOKEN="__TOKEN__";
 const CFG=__CFG__;
 const PRESETS={java:[25565,"TCP"],bedrock:[19132,"UDP"],custom:null};
-let preset=CFG.preset in PRESETS?CFG.preset:"java", st={};
+let preset=CFG.preset in PRESETS?CFG.preset:"java", st={}, jar="";
 const $=id=>document.getElementById(id);
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 
-async function api(name,body={}){
+async function api(name,body={},quiet=false){
   const r=await fetch("/api/"+name,{method:"POST",headers:{"Content-Type":"application/json","X-Token":TOKEN},body:JSON.stringify(body)});
-  const d=await r.json(); (d.logs||[]).forEach(([k,m])=>log(m,k)); return d;
+  const d=await r.json(); if(!quiet)(d.logs||[]).forEach(([k,m])=>log(m,k)); return d;
 }
 function log(msg,kind="info"){
   const el=document.createElement("div"); el.className=kind;
   el.innerHTML="<time>"+new Date().toTimeString().slice(0,8)+"</time>";
   el.appendChild(document.createTextNode(msg)); $("log").prepend(el);
 }
-function form(){return {preset,port:+$("port").value,proto:$("proto").value}}
-function setPreset(p){
-  preset=p;
-  document.querySelectorAll("#seg button").forEach(b=>b.classList.toggle("on",b.dataset.p===p));
-  const v=PRESETS[p];
-  if(v){$("port").value=v[0];$("proto").value=v[1];}
-  else if(CFG.preset==="custom"){$("port").value=CFG.port;$("proto").value=CFG.proto;}
-  $("port").disabled=$("proto").disabled=!!v;
-}
+function esc(s){const d=document.createElement("div");d.textContent=s;return d.innerHTML}
+
+/* ---------- 탭 ---------- */
+document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll(".tabs button").forEach(x=>x.classList.toggle("on",x===b));
+  document.querySelectorAll(".view").forEach(v=>v.classList.toggle("on",v.id==="v-"+b.dataset.tab));
+  if(b.dataset.tab==="manual") refresh();
+});
+
+/* ---------- 상태 ---------- */
 function showStatus(s){
   st=s;
   $("router").textContent=s.found?s.router:"찾지 못함";
@@ -616,11 +943,169 @@ function showStatus(s){
 async function discover(){
   $("router").textContent="찾는 중..."; $("dRouter").className="dot wait";
   log("공유기(UPnP)를 찾는 중...");
-  const d=await api("discover"); showStatus(d.status); refresh();
+  const d=await api("discover"); showStatus(d.status); return d.status;
+}
+function address(port){
+  const ip=st.public_ip||st.wan; port=+port;
+  return ip?(port===25565?ip:ip+":"+port):"";
+}
+
+/* ---------- 단계별 가이드 ---------- */
+const STEP=n=>document.querySelector('.step[data-s="'+n+'"]');
+const gport=()=>+$("gport").value||25565;
+const done=new Set();
+function setStep(n,state,text,msg){
+  const s=STEP(n); s.classList.remove("ok","bad","run"); if(state) s.classList.add(state);
+  s.querySelector(".badge").textContent=text||{ok:"완료",bad:"확인 필요",run:"진행 중"}[state]||"대기";
+  const m=$("m"+n); if(m&&msg!==undefined){m.className="msg "+(state||"");m.innerHTML=msg;}
+  if(state==="ok") done.add(n); else done.delete(n);
+  $("bar").style.width=(done.size/7*100)+"%";
+}
+function openStep(n){
+  document.querySelectorAll(".step").forEach(s=>{const on=+s.dataset.s===n;s.classList.toggle("open",on);s.classList.toggle("cur",on);});
+  STEP(n).scrollIntoView({behavior:"smooth",block:"nearest"});
+}
+document.querySelectorAll(".step .head").forEach(h=>h.onclick=()=>{
+  const s=h.parentElement; const open=!s.classList.contains("open");
+  document.querySelectorAll(".step").forEach(x=>{x.classList.remove("open","cur")});
+  if(open){s.classList.add("open","cur")}
+});
+function next(n){ if(n<7){openStep(n+1)} if(n+1===7) showInvite(); }
+function withBtn(id,fn){const b=$(id);b.onclick=async()=>{b.disabled=true;try{await fn()}catch(e){log(String(e),"bad")}finally{b.disabled=false}}}
+
+// 1단계
+$("folder").value=CFG.folder||""; $("gport").value=CFG.port&&preset!=="bedrock"?CFG.port:25565;
+$("gport").oninput=()=>{$("p3").textContent=gport()};
+withBtn("pick",async()=>{const d=await api("pick_folder");if(d.path){$("folder").value=d.path;$("check1").click()}});
+const FIXES={
+  props:()=>'<button class="btn sm primary" data-fix="props">자동으로 고치기</button>',
+  eula:()=>'<label><input type="checkbox" id="agree"> <a href="https://aka.ms/MinecraftEULA" target="_blank">마인크래프트 EULA</a>를 읽었고 동의합니다</label> <button class="btn sm primary" data-fix="eula">동의하고 설정</button>',
+  download_paper:()=>'<a class="btn sm" href="https://papermc.io/downloads/paper" target="_blank">Paper 다운로드 페이지 열기</a> <span style="color:var(--sub);font-size:12px">받은 jar를 폴더에 넣고 다시 점검</span>',
+  java:v=>'<a class="btn sm" href="https://adoptium.net/temurin/releases/?version='+v+'&os=windows" target="_blank">Java '+v+' 다운로드</a> <span style="color:var(--sub);font-size:12px">.msi로 설치 후 이 프로그램을 다시 켜고 점검</span>',
+};
+async function check1(){
+  setStep(1,"run","점검 중",'<span>점검하는 중...</span>');
+  const d=await api("check_server",{folder:$("folder").value,port:gport()},true);
+  (d.logs||[]).forEach(([k,m])=>log(m,k));
+  if(!d.checks){setStep(1,"bad",null,"점검하지 못했어요.");return false}
+  jar=d.jar||""; $("p3").textContent=gport();
+  $("checks").innerHTML=d.checks.map(c=>{
+    const ic=c.ok===true?'<span class="ic y">✓</span>':c.ok===false?'<span class="ic n">✗</span>':'<span class="ic q">!</span>';
+    let fix="";
+    if(c.ok===false&&c.fix){const [k,v]=c.fix.split(":");fix='<div class="fixbox">'+FIXES[k](v)+'</div>'}
+    return '<li>'+ic+'<div class="t"><b>'+esc(c.label)+'</b><span>'+esc(c.detail)+'</span>'+fix+'</div></li>';
+  }).join("");
+  $("checks").querySelectorAll("[data-fix]").forEach(b=>b.onclick=async()=>{
+    const what=b.dataset.fix, agree=what==="eula"?($("agree")||{}).checked:false;
+    if(what==="eula"&&!agree){log("EULA 동의 체크박스를 먼저 체크해 주세요.","bad");return}
+    await api("fix_server",{folder:$("folder").value,port:gport(),what,agree}); check1();
+  });
+  if(d.ok){setStep(1,"ok",null,"서버 폴더 준비 완료! 다음 단계로 넘어갈게요.");next(1);setTimeout(()=>$("go2").click(),400);return true}
+  setStep(1,"bad",null,"✗ 표시된 항목을 해결한 뒤 다시 점검해 주세요. 버튼으로 바로 고칠 수 있는 항목도 있어요.");return false;
+}
+withBtn("check1",check1);
+
+// 2단계
+withBtn("go2",async()=>{
+  setStep(2,"run",null,"공유기를 찾는 중... (몇 초 걸려요)"); $("tip2").style.display="none";
+  const s=await discover();
+  if(!s.found){
+    setStep(2,"bad",null,"UPnP 공유기를 찾지 못했어요.");
+    $("tip2").innerHTML="<b>이렇게 해 보세요</b><br>1. 브라우저 주소창에 공유기 주소(보통 <b>192.168.0.1</b> 또는 <b>192.168.1.1</b>)를 입력해 관리 페이지에 들어가요.<br>2. ipTIME: 고급 설정 → 특수기능 → <b>UPnP 설정</b> → 실행 / 다른 공유기: 'UPnP' 메뉴를 켜요.<br>3. 저장 후 이 단계의 버튼을 다시 눌러 주세요.";
+    $("tip2").style.display="block"; return;
+  }
+  if(s.warn){
+    setStep(2,"bad","주의 필요","공유기는 찾았지만 문제가 있을 수 있어요: "+esc(s.warn)+'<div class="fixbox"><button class="btn sm" id="force2">그래도 계속하기</button></div>');
+    $("force2").onclick=()=>{setStep(2,"ok","주의하며 진행");next(2)}; return;
+  }
+  setStep(2,"ok",null,"공유기 <b>"+esc(s.router)+"</b> 확인! 포트를 열 수 있는 환경이에요."); next(2);
+});
+
+// 3단계
+withBtn("go3",async()=>{
+  if(!st.found){setStep(3,"bad",null,"2단계에서 공유기를 먼저 찾아 주세요.");return}
+  setStep(3,"run",null,"포트를 여는 중...");
+  await api("open",{preset:"java",port:gport(),proto:"TCP"});
+  const c=await api("check_portmap",{port:gport()});
+  if(c.ok){setStep(3,"ok",null,gport()+"번 포트가 내 PC("+esc(st.local_ip)+")로 열렸어요.");next(3)}
+  else setStep(3,"bad",null,esc((c.logs[0]||["",""])[1])+" 아래 기록을 확인해 주세요.");
+});
+
+// 4단계
+async function check4(){
+  const c=await api("check_firewall",{port:gport()},true);
+  if(c.ok){setStep(4,"ok",null,"방화벽 허용 규칙이 있어요.");next(4);return true}
+  setStep(4,"bad",null,"아직 허용 규칙이 없어요. 관리자 승인 창에서 '예'를 눌렀는지 확인하고 다시 시도해 주세요.");return false;
+}
+withBtn("go4",async()=>{
+  setStep(4,"run",null,"관리자 승인 창이 뜨면 '예'를 눌러 주세요...");
+  await api("firewall",{port:gport(),proto:"TCP"});
+  for(let i=0;i<10;i++){await sleep(1500); const c=await api("check_firewall",{port:gport()},true); if(c.ok){return check4()}}
+  check4();
+});
+withBtn("re4",check4);
+
+// 5단계
+$("mem").value=String(CFG.mem||4);
+async function check5(){
+  const c=await api("check_listen",{port:gport()},true);
+  if(c.ok){setStep(5,"ok",null,"서버가 "+gport()+"번 포트로 켜져 있어요!");next(5);return true}
+  return false;
+}
+withBtn("go5",async()=>{
+  if(await check5()) return;
+  await api("start_server",{folder:$("folder").value,jar,mem:+$("mem").value});
+  for(let t=0;t<180;t+=3){
+    setStep(5,"run",null,"서버가 켜지길 기다리는 중... ("+t+"초) 새로 뜬 검은 창에 'Done'이 나오면 다 켜진 거예요.");
+    await sleep(3000); if(await check5()) return;
+  }
+  setStep(5,"bad",null,"3분이 지나도 서버가 응답하지 않아요. 서버 창에 빨간 오류가 있는지 확인해 주세요. (Java 버전, EULA, 포트 중복 등)");
+});
+withBtn("re5",async()=>{ if(!await check5()) setStep(5,"bad",null,gport()+"번 포트로 응답하는 서버가 없어요. '서버 시작'을 누르거나 직접 켜 주세요."); });
+
+// 6단계
+withBtn("go6",async()=>{
+  setStep(6,"run",null,"밖에서 접속해 보는 중... (최대 15초)"); $("tip6").style.display="none";
+  const d=await api("test",{port:gport(),proto:"TCP"});
+  if(d.online){setStep(6,"ok",null,"🎉 밖에서 접속이 돼요! 친구들이 들어올 수 있어요.");next(6);return}
+  setStep(6,"bad",null,"밖에서 접속이 안 돼요.");
+  const hints=[];
+  if(!done.has(5)) hints.push("5단계: 서버가 켜져 있지 않아요.");
+  if(!done.has(3)) hints.push("3단계: 포트가 열려 있지 않아요.");
+  if(!done.has(4)) hints.push("4단계: 방화벽 허용이 안 됐어요.");
+  if(st.warn) hints.push("이중 NAT 상태라 윗단 공유기(통신사 모뎀 등)도 설정해야 해요.");
+  hints.push("방금 바꾼 설정은 1분 정도 지나야 반영될 수 있어요. 잠시 후 다시 테스트해 보세요.");
+  hints.push("그래도 안 되면 통신사가 포트를 막았을 수 있어요. 이 경우 playit.gg 같은 터널링 서비스를 써야 해요.");
+  $("tip6").innerHTML="<b>확인해 볼 것</b><br>• "+hints.map(esc).join("<br>• "); $("tip6").style.display="block";
+});
+
+// 7단계
+function showInvite(){$("addr7").textContent=address(gport())||"공인 IP 확인 실패"; if(st.public_ip||st.wan) setStep(7,"ok","준비 완료");}
+withBtn("copy7",async()=>{const a=address(gport());if(!a)return;try{await navigator.clipboard.writeText(a)}catch(e){}log("친구 접속 주소 복사: "+a,"ok")});
+
+// 처음부터 자동 점검
+async function runAll(){
+  for(let n=1;n<=7;n++) setStep(n,null,"대기","");
+  document.querySelectorAll(".msg").forEach(m=>m.className="msg");
+  openStep(1);
+  if(!$("folder").value) return;
+  if(!await check1()) return;
+}
+withBtn("restart",runAll);
+
+/* ---------- 직접 관리 ---------- */
+function form(){return {preset,port:+$("port").value,proto:$("proto").value}}
+function setPreset(p){
+  preset=p;
+  document.querySelectorAll("#seg button").forEach(b=>b.classList.toggle("on",b.dataset.p===p));
+  const v=PRESETS[p];
+  if(v){$("port").value=v[0];$("proto").value=v[1];}
+  else if(CFG.preset==="custom"){$("port").value=CFG.port;$("proto").value=CFG.proto||"TCP";}
+  $("port").disabled=$("proto").disabled=!!v;
 }
 async function refresh(){
-  const d=await api("list"), tb=$("list"); tb.innerHTML="";
-  if(!d.items.length){tb.innerHTML='<tr><td colspan="6" class="empty">열려 있는 포트가 없어요</td></tr>';return;}
+  const d=await api("list",{},true), tb=$("list"); tb.innerHTML="";
+  if(!d.items||!d.items.length){tb.innerHTML='<tr><td colspan="6" class="empty">열려 있는 포트가 없어요</td></tr>';return;}
   d.items.forEach(i=>{
     const tr=document.createElement("tr");
     [i.ext,i.proto,i.client,i.int,i.desc].forEach(v=>{const td=document.createElement("td");td.textContent=v;tr.appendChild(td)});
@@ -629,28 +1114,23 @@ async function refresh(){
     td.appendChild(b);tr.appendChild(td);tb.appendChild(tr);
   });
 }
-function address(){
-  const ip=st.public_ip||st.wan, p=+$("port").value;
-  return ip?(p===25565?ip:ip+":"+p):"";
-}
 document.querySelectorAll("#seg button").forEach(b=>b.onclick=()=>setPreset(b.dataset.p));
 document.querySelectorAll("[data-act]").forEach(b=>b.onclick=async()=>{
   const act=b.dataset.act; b.disabled=true;
   if(act==="test") log("외부 접속 테스트 중... (최대 15초)");
-  try{
-    const d=await api(act,form());
-    if(act==="open"||act==="close") refresh();
-    if(act==="test"&&d.online){$("addrText").textContent=address();$("addr").style.display="block";}
-  }finally{b.disabled=false}
+  try{ await api(act,form()); if(act==="open"||act==="close") refresh(); }finally{b.disabled=false}
 });
 $("copy").onclick=async()=>{
-  const a=address(); if(!a){log("공인 IP를 아직 확인하지 못했어요.","bad");return;}
+  const a=address($("port").value); if(!a){log("공인 IP를 아직 확인하지 못했어요.","bad");return;}
   try{await navigator.clipboard.writeText(a)}catch(e){}
-  $("addrText").textContent=a;$("addr").style.display="block";log("친구 접속 주소 복사: "+a,"ok");
+  log("친구 접속 주소 복사: "+a,"ok");
 };
-$("refresh").onclick=refresh; $("rediscover").onclick=discover;
-setInterval(()=>api("ping").catch(()=>{}),15000);
-setPreset(preset); discover();
+$("refresh").onclick=refresh; $("rediscover").onclick=async()=>{await discover();refresh()};
+setInterval(()=>api("ping",{},true).catch(()=>{}),15000);
+
+/* ---------- 시작 ---------- */
+setPreset(preset); openStep(1);
+discover().then(()=>{ if($("folder").value) check1(); });
 </script></body></html>"""
 
 
