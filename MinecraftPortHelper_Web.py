@@ -643,6 +643,11 @@ def api_start_server(body):
     return {"logs": [("ok", f"서버를 새 창에서 켰어요 (메모리 {mem}GB). 처음 켤 때는 1~2분 걸릴 수 있어요.")]}
 
 
+def api_set_option(body):
+    update_cfg(auto_start=bool(body.get("auto_start")))
+    return {"ok": True}
+
+
 def api_check_listen(body):
     port = get_port(body)
     return {"ok": local_server_running(port)}
@@ -652,7 +657,8 @@ ROUTES = {"discover": api_discover, "open": api_open, "close": api_close, "list"
           "delete": api_delete, "firewall": api_firewall, "test": api_test, "ping": api_ping,
           "pick_folder": api_pick_folder, "check_server": api_check_server, "fix_server": api_fix_server,
           "check_portmap": api_check_portmap, "check_firewall": api_check_firewall,
-          "start_server": api_start_server, "check_listen": api_check_listen}
+          "start_server": api_start_server, "check_listen": api_check_listen,
+          "set_option": api_set_option}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -797,6 +803,11 @@ td .x:hover{color:var(--red);border-color:var(--red)}
 #log div{padding:3px 0;border-bottom:1px dashed #262a31}
 #log .ok{color:#9fe39f}#log .bad{color:#f3a39d}#log .info{color:var(--sub)}
 #log time{color:#666c76;margin-right:8px}
+.auto{border-color:rgba(92,201,92,.45);background:linear-gradient(180deg,rgba(92,201,92,.07),var(--card))}
+.autorow{display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.hint{color:var(--sub);font-size:13px}
+.btn.big{padding:13px 26px;font-size:16px}
+.chk{display:inline-flex;gap:6px;align-items:center;margin-top:10px;cursor:pointer}
 @media(max-width:620px){.grid{grid-template-columns:repeat(2,1fr)}.three{grid-template-columns:1fr}.body{padding-left:16px}}
 </style></head><body><div class="wrap">
 <header><div class="logo"></div><div><h1>마인크래프트 포트 도우미</h1><p>페이퍼 서버를 친구들에게 여는 과정을 하나씩 같이 해요</p></div></header>
@@ -815,6 +826,12 @@ td .x:hover{color:var(--red);border-color:var(--red)}
 
 <!-- ================= 단계별 가이드 ================= -->
 <div class="view on" id="v-guide">
+ <div class="card auto">
+  <div class="autorow"><div><h2 style="margin:0 0 2px">한 번에 서버 열기</h2><span class="hint">서버 폴더만 지정해 두면 점검 → 포트 열기 → 방화벽 → 서버 실행 → 외부 테스트까지 자동으로 진행해요.</span></div>
+  <button class="btn primary big" id="autoGo">▶ 서버 열기</button></div>
+  <label class="chk"><input type="checkbox" id="autoStart"> 이 프로그램을 켜면 바로 자동으로 서버 열기</label>
+  <div class="msg" id="autoMsg"></div>
+ </div>
  <div class="progress"><i id="bar"></i></div>
 
  <div class="step" data-s="1"><div class="head"><div class="num">1</div><h3>서버 폴더 준비<small>Paper 파일 · Java · EULA · server.properties</small></h3><span class="badge">대기</span></div>
@@ -871,7 +888,7 @@ td .x:hover{color:var(--red);border-color:var(--red)}
    <div class="tip">• 마인크래프트 → 멀티플레이 → 서버 추가 → 위 주소 입력<br>
    • 나는 같은 집 안이라 <b>localhost</b>로 접속하세요. (공인 IP로는 안 들어가질 수 있어요)<br>
    • 공인 IP는 공유기를 재부팅하면 바뀔 수 있어요. 안 되면 이 화면에서 주소를 다시 확인하세요.<br>
-   • 다음에 서버를 열 때도 이 프로그램을 켜고 "처음부터 점검"을 한 번 눌러 주세요. (PC IP가 바뀌었을 수 있어요)</div>
+   • 다음에 서버를 열 때는 이 프로그램을 켜고 "▶ 서버 열기"만 누르면 돼요. (PC IP가 바뀌어도 다시 맞춰 줘요)</div>
   </div></div>
 
  <div class="row" style="margin-top:6px"><button class="btn" id="restart">처음부터 점검</button></div>
@@ -983,7 +1000,7 @@ const FIXES={
   download_paper:()=>'<a class="btn sm" href="https://papermc.io/downloads/paper" target="_blank">Paper 다운로드 페이지 열기</a> <span style="color:var(--sub);font-size:12px">받은 jar를 폴더에 넣고 다시 점검</span>',
   java:v=>'<a class="btn sm" href="https://adoptium.net/temurin/releases/?version='+v+'&os=windows" target="_blank">Java '+v+' 다운로드</a> <span style="color:var(--sub);font-size:12px">.msi로 설치 후 이 프로그램을 다시 켜고 점검</span>',
 };
-async function check1(){
+async function check1(auto){
   setStep(1,"run","점검 중",'<span>점검하는 중...</span>');
   const d=await api("check_server",{folder:$("folder").value,port:gport()},true);
   (d.logs||[]).forEach(([k,m])=>log(m,k));
@@ -1000,74 +1017,95 @@ async function check1(){
     if(what==="eula"&&!agree){log("EULA 동의 체크박스를 먼저 체크해 주세요.","bad");return}
     await api("fix_server",{folder:$("folder").value,port:gport(),what,agree}); check1();
   });
-  if(d.ok){setStep(1,"ok",null,"서버 폴더 준비 완료! 다음 단계로 넘어갈게요.");next(1);setTimeout(()=>$("go2").click(),400);return true}
+  if(d.ok){setStep(1,"ok",null,"서버 폴더 준비 완료! 다음 단계로 넘어갈게요.");if(!auto){next(1);setTimeout(()=>$("go2").click(),400)}return true}
+  const bad=d.checks.filter(c=>c.required&&c.ok===false);
+  if(auto===true&&bad.length&&bad.every(c=>c.fix==="props")){
+    log("server.properties를 자동으로 고칩니다.","info");
+    await api("fix_server",{folder:$("folder").value,port:gport(),what:"props"});
+    return check1("fixed");
+  }
   setStep(1,"bad",null,"✗ 표시된 항목을 해결한 뒤 다시 점검해 주세요. 버튼으로 바로 고칠 수 있는 항목도 있어요.");return false;
 }
 withBtn("check1",check1);
 
 // 2단계
-withBtn("go2",async()=>{
+async function step2(auto){
   setStep(2,"run",null,"공유기를 찾는 중... (몇 초 걸려요)"); $("tip2").style.display="none";
   const s=await discover();
   if(!s.found){
     setStep(2,"bad",null,"UPnP 공유기를 찾지 못했어요.");
     $("tip2").innerHTML="<b>이렇게 해 보세요</b><br>1. 브라우저 주소창에 공유기 주소(보통 <b>192.168.0.1</b> 또는 <b>192.168.1.1</b>)를 입력해 관리 페이지에 들어가요.<br>2. ipTIME: 고급 설정 → 특수기능 → <b>UPnP 설정</b> → 실행 / 다른 공유기: 'UPnP' 메뉴를 켜요.<br>3. 저장 후 이 단계의 버튼을 다시 눌러 주세요.";
-    $("tip2").style.display="block"; return;
+    $("tip2").style.display="block"; return false;
   }
   if(s.warn){
+    if(auto){setStep(2,"ok","주의하며 진행","공유기는 찾았지만 문제가 있을 수 있어요: "+esc(s.warn));return true}
     setStep(2,"bad","주의 필요","공유기는 찾았지만 문제가 있을 수 있어요: "+esc(s.warn)+'<div class="fixbox"><button class="btn sm" id="force2">그래도 계속하기</button></div>');
-    $("force2").onclick=()=>{setStep(2,"ok","주의하며 진행");next(2)}; return;
+    $("force2").onclick=()=>{setStep(2,"ok","주의하며 진행");next(2)}; return false;
   }
-  setStep(2,"ok",null,"공유기 <b>"+esc(s.router)+"</b> 확인! 포트를 열 수 있는 환경이에요."); next(2);
-});
+  setStep(2,"ok",null,"공유기 <b>"+esc(s.router)+"</b> 확인! 포트를 열 수 있는 환경이에요."); return true;
+}
+withBtn("go2",async()=>{ if(await step2(false)) next(2); });
 
 // 3단계
-withBtn("go3",async()=>{
-  if(!st.found){setStep(3,"bad",null,"2단계에서 공유기를 먼저 찾아 주세요.");return}
-  setStep(3,"run",null,"포트를 여는 중...");
-  await api("open",{preset:"java",port:gport(),proto:"TCP"});
-  const c=await api("check_portmap",{port:gport()});
-  if(c.ok){setStep(3,"ok",null,gport()+"번 포트가 내 PC("+esc(st.local_ip)+")로 열렸어요.");next(3)}
-  else setStep(3,"bad",null,esc((c.logs[0]||["",""])[1])+" 아래 기록을 확인해 주세요.");
-});
+async function step3(){
+  if(!st.found){setStep(3,"bad",null,"2단계에서 공유기를 먼저 찾아 주세요.");return false}
+  setStep(3,"run",null,"포트 확인 중...");
+  let c=await api("check_portmap",{port:gport()},true);
+  if(!c.ok){
+    setStep(3,"run",null,"포트를 여는 중...");
+    await api("open",{preset:"java",port:gport(),proto:"TCP"});
+    c=await api("check_portmap",{port:gport()});
+  }
+  if(c.ok){setStep(3,"ok",null,gport()+"번 포트가 내 PC("+esc(st.local_ip)+")로 열려 있어요.");return true}
+  setStep(3,"bad",null,esc((c.logs&&c.logs[0]||["",""])[1])+" 아래 기록을 확인해 주세요.");return false;
+}
+withBtn("go3",async()=>{ if(await step3()) next(3); });
 
 // 4단계
 async function check4(){
   const c=await api("check_firewall",{port:gport()},true);
-  if(c.ok){setStep(4,"ok",null,"방화벽 허용 규칙이 있어요.");next(4);return true}
+  if(c.ok){setStep(4,"ok",null,"방화벽 허용 규칙이 있어요.");return true}
   setStep(4,"bad",null,"아직 허용 규칙이 없어요. 관리자 승인 창에서 '예'를 눌렀는지 확인하고 다시 시도해 주세요.");return false;
 }
-withBtn("go4",async()=>{
+async function step4(){
+  if(await check4()) return true;            // 이미 있으면 관리자 창 없이 통과
   setStep(4,"run",null,"관리자 승인 창이 뜨면 '예'를 눌러 주세요...");
   await api("firewall",{port:gport(),proto:"TCP"});
-  for(let i=0;i<10;i++){await sleep(1500); const c=await api("check_firewall",{port:gport()},true); if(c.ok){return check4()}}
-  check4();
-});
-withBtn("re4",check4);
+  for(let i=0;i<20;i++){await sleep(1500); const c=await api("check_firewall",{port:gport()},true); if(c.ok) break;}
+  return check4();
+}
+withBtn("go4",async()=>{ if(await step4()) next(4); });
+withBtn("re4",async()=>{ if(await check4()) next(4); });
 
 // 5단계
 $("mem").value=String(CFG.mem||4);
 async function check5(){
   const c=await api("check_listen",{port:gport()},true);
-  if(c.ok){setStep(5,"ok",null,"서버가 "+gport()+"번 포트로 켜져 있어요!");next(5);return true}
+  if(c.ok){setStep(5,"ok",null,"서버가 "+gport()+"번 포트로 켜져 있어요!");return true}
   return false;
 }
-withBtn("go5",async()=>{
-  if(await check5()) return;
+async function step5(){
+  if(await check5()) return true;            // 이미 켜져 있으면 그대로 사용
   await api("start_server",{folder:$("folder").value,jar,mem:+$("mem").value});
   for(let t=0;t<180;t+=3){
     setStep(5,"run",null,"서버가 켜지길 기다리는 중... ("+t+"초) 새로 뜬 검은 창에 'Done'이 나오면 다 켜진 거예요.");
-    await sleep(3000); if(await check5()) return;
+    await sleep(3000); if(await check5()) return true;
   }
   setStep(5,"bad",null,"3분이 지나도 서버가 응답하지 않아요. 서버 창에 빨간 오류가 있는지 확인해 주세요. (Java 버전, EULA, 포트 중복 등)");
-});
-withBtn("re5",async()=>{ if(!await check5()) setStep(5,"bad",null,gport()+"번 포트로 응답하는 서버가 없어요. '서버 시작'을 누르거나 직접 켜 주세요."); });
+  return false;
+}
+withBtn("go5",async()=>{ if(await step5()) next(5); });
+withBtn("re5",async()=>{ if(await check5()) next(5); else setStep(5,"bad",null,gport()+"번 포트로 응답하는 서버가 없어요. '서버 시작'을 누르거나 직접 켜 주세요."); });
 
 // 6단계
-withBtn("go6",async()=>{
-  setStep(6,"run",null,"밖에서 접속해 보는 중... (최대 15초)"); $("tip6").style.display="none";
-  const d=await api("test",{port:gport(),proto:"TCP"});
-  if(d.online){setStep(6,"ok",null,"🎉 밖에서 접속이 돼요! 친구들이 들어올 수 있어요.");next(6);return}
+async function step6(retries){
+  $("tip6").style.display="none";
+  for(let i=0;i<=retries;i++){
+    if(i>0){ for(let t=20;t>0;t--){setStep(6,"run",null,"방금 연 포트가 반영되길 기다렸다가 다시 테스트해요... ("+t+"초)");await sleep(1000)} }
+    setStep(6,"run",null,"밖에서 접속해 보는 중... (최대 15초)");
+    const d=await api("test",{port:gport(),proto:"TCP"});
+    if(d.online){setStep(6,"ok",null,"🎉 밖에서 접속이 돼요! 친구들이 들어올 수 있어요.");return true}
+  }
   setStep(6,"bad",null,"밖에서 접속이 안 돼요.");
   const hints=[];
   if(!done.has(5)) hints.push("5단계: 서버가 켜져 있지 않아요.");
@@ -1077,19 +1115,57 @@ withBtn("go6",async()=>{
   hints.push("방금 바꾼 설정은 1분 정도 지나야 반영될 수 있어요. 잠시 후 다시 테스트해 보세요.");
   hints.push("그래도 안 되면 통신사가 포트를 막았을 수 있어요. 이 경우 playit.gg 같은 터널링 서비스를 써야 해요.");
   $("tip6").innerHTML="<b>확인해 볼 것</b><br>• "+hints.map(esc).join("<br>• "); $("tip6").style.display="block";
-});
+  return false;
+}
+withBtn("go6",async()=>{ if(await step6(0)) next(6); });
 
 // 7단계
 function showInvite(){$("addr7").textContent=address(gport())||"공인 IP 확인 실패"; if(st.public_ip||st.wan) setStep(7,"ok","준비 완료");}
 withBtn("copy7",async()=>{const a=address(gport());if(!a)return;try{await navigator.clipboard.writeText(a)}catch(e){}log("친구 접속 주소 복사: "+a,"ok")});
 
-// 처음부터 자동 점검
+/* ---------- 원클릭 자동 실행 ---------- */
+let autoRunning=false;
+function autoMsg(html,kind){const m=$("autoMsg");m.className="msg "+kind;m.innerHTML=html}
+async function autoRun(){
+  if(autoRunning) return;
+  if(!$("folder").value){autoMsg("먼저 서버 폴더를 지정해 주세요. (1단계의 '찾아보기')","bad");openStep(1);return}
+  autoRunning=true; $("autoGo").disabled=true;
+  for(let n=1;n<=7;n++) setStep(n,null,"대기","");
+  document.querySelectorAll(".step .msg").forEach(m=>m.className="msg");
+  log("▶ 자동으로 서버 열기 시작","ok");
+  const steps=[
+    [1,"서버 폴더 점검", ()=>check1(true)],
+    [2,"공유기 확인",    ()=>step2(true)],
+    [3,"포트 열기",      step3],
+    [4,"방화벽 허용",    step4],
+    [5,"서버 켜기",      step5],
+    [6,"외부 접속 테스트",()=>step6(1)],
+  ];
+  try{
+    for(const [n,name,fn] of steps){
+      openStep(n); autoMsg("<b>"+n+"/6 "+name+"</b> 진행 중...","run");
+      if(!await fn()){
+        autoMsg("<b>"+n+"단계("+name+")</b>에서 멈췄어요. 펼쳐진 단계의 안내대로 해결한 뒤 다시 눌러 주세요."
+                +(n===6?" (서버는 켜져 있어요)":""),"bad");
+        log("자동 실행이 "+n+"단계에서 멈췄습니다.","bad");
+        return;
+      }
+    }
+    openStep(7); showInvite();
+    autoMsg("🎉 서버가 열렸어요! 친구에게 <b>"+esc(address(gport()))+"</b> 를 알려 주세요.","ok");
+    log("자동 실행 완료","ok");
+  }finally{autoRunning=false; $("autoGo").disabled=false}
+}
+$("autoGo").onclick=autoRun;
+$("autoStart").checked=!!CFG.auto_start;
+$("autoStart").onchange=()=>api("set_option",{auto_start:$("autoStart").checked},true);
+
+// 처음부터 점검 (단계별로 직접)
 async function runAll(){
   for(let n=1;n<=7;n++) setStep(n,null,"대기","");
-  document.querySelectorAll(".msg").forEach(m=>m.className="msg");
+  document.querySelectorAll(".step .msg").forEach(m=>m.className="msg");
   openStep(1);
-  if(!$("folder").value) return;
-  if(!await check1()) return;
+  if($("folder").value) await check1();
 }
 withBtn("restart",runAll);
 
@@ -1130,7 +1206,9 @@ setInterval(()=>api("ping",{},true).catch(()=>{}),15000);
 
 /* ---------- 시작 ---------- */
 setPreset(preset); openStep(1);
-discover().then(()=>{ if($("folder").value) check1(); });
+discover().then(()=>{
+  if($("folder").value){ if(CFG.auto_start) autoRun(); else check1(); }
+});
 </script></body></html>"""
 
 

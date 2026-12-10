@@ -7,6 +7,12 @@
 - **Actions** 탭 → 가장 최근 "Build EXE" 실행 → 아래쪽 **Artifacts**에서 `MinecraftPortHelper` 받기
 - 또는 **Releases**에서 `MinecraftPortHelper.exe` 받기 (`v` 로 시작하는 태그를 만들면 자동으로 붙음)
 
+## 한 번에 서버 열기
+1단계에서 서버 폴더를 지정하고 **▶ 서버 열기**를 누르면 아래 과정을 자동으로 진행합니다.
+server.properties 포트·server-ip는 자동으로 고치고, 이미 열린 포트·방화벽 규칙·켜진 서버는 건너뜁니다.
+(EULA 동의와 방화벽 관리자 승인은 처음 한 번만 직접 해 주세요.)
+"이 프로그램을 켜면 바로 자동으로 서버 열기"를 체크하면 exe만 실행해도 서버가 열립니다.
+
 ## 사용법 (단계별 가이드)
 `MinecraftPortHelper.exe`를 실행하면 **단계별 가이드** 탭이 열립니다. 위에서부터 차례로 진행하세요.
 
