@@ -638,6 +638,7 @@ def api_start_server(body):
     if not jar or not os.path.exists(os.path.join(folder, jar)):
         raise ValueError("서버 파일(.jar)을 찾을 수 없어요. 1단계를 먼저 확인해 주세요.")
     update_cfg(mem=mem)
+    rcon_ensure(folder)  # 프로그램에서 화이트리스트/OP를 바로 관리할 수 있게
     subprocess.Popen(["java", f"-Xms{mem}G", f"-Xmx{mem}G", "-jar", jar, "nogui"],
                      cwd=folder, creationflags=NEW_CONSOLE)
     return {"logs": [("ok", f"서버를 새 창에서 켰어요 (메모리 {mem}GB). 처음 켤 때는 1~2분 걸릴 수 있어요.")]}
@@ -653,12 +654,252 @@ def api_check_listen(body):
     return {"ok": local_server_running(port)}
 
 
+# ---------------------------------------------------------------- 플레이어 관리 (화이트리스트 / OP)
+import hashlib
+import struct
+import uuid as uuidlib
+
+NAME_RE = re.compile(r"^[A-Za-z0-9_]{3,16}$")
+COLOR_RE = re.compile(r"§.")
+
+
+class Rcon:
+    """마인크래프트 RCON (서버에 명령어를 보내는 기능)"""
+
+    def __init__(self, port, password):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=4)
+        self.rid = 0
+        if self._send(3, password) == -1:
+            self.sock.close()
+            raise PermissionError("RCON 비밀번호가 맞지 않아요.")
+
+    def _recv_exact(self, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("RCON 연결이 끊겼어요.")
+            buf += chunk
+        return buf
+
+    def _send(self, ptype, body):
+        self.rid += 1
+        data = struct.pack("<ii", self.rid, ptype) + body.encode("utf-8") + b"\x00\x00"
+        self.sock.sendall(struct.pack("<i", len(data)) + data)
+        length = struct.unpack("<i", self._recv_exact(4))[0]
+        pkt = self._recv_exact(length)
+        rid = struct.unpack("<i", pkt[:4])[0]
+        self.last = pkt[8:-2].decode("utf-8", errors="replace")
+        return rid
+
+    def cmd(self, command):
+        self._send(2, command)
+        return COLOR_RE.sub("", self.last).strip()
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def server_folder(body):
+    folder = (body.get("folder") or "").strip().strip('"')
+    if not folder or not os.path.isdir(folder):
+        raise ValueError("서버 폴더가 지정되지 않았어요. 단계별 가이드 1단계에서 폴더를 먼저 지정해 주세요.")
+    return folder
+
+
+def rcon_ensure(folder):
+    """server.properties에 RCON을 켜 둔다. (다음 서버 시작부터 적용)"""
+    path = os.path.join(folder, "server.properties")
+    props = read_props(path) if os.path.exists(path) else {}
+    updates = {}
+    if props.get("enable-rcon", "false").lower() != "true":
+        updates["enable-rcon"] = "true"
+    if not props.get("rcon.password"):
+        updates["rcon.password"] = secrets.token_urlsafe(18)
+    if not props.get("rcon.port"):
+        updates["rcon.port"] = "25575"
+    if props.get("broadcast-rcon-to-ops", "true").lower() != "false":
+        updates["broadcast-rcon-to-ops"] = "false"
+    if updates:
+        write_props(path, updates)
+    return bool(updates)
+
+
+def rcon_open(folder):
+    path = os.path.join(folder, "server.properties")
+    if not os.path.exists(path):
+        return None
+    p = read_props(path)
+    if p.get("enable-rcon", "false").lower() != "true" or not p.get("rcon.password"):
+        return None
+    try:
+        return Rcon(int(p.get("rcon.port", "25575") or 25575), p["rcon.password"])
+    except Exception:
+        return None
+
+
+def read_json_list(folder, name):
+    try:
+        with open(os.path.join(folder, name), encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def write_json_list(folder, name, data):
+    with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+
+
+def lookup_player(folder, name):
+    """닉네임 → (정확한 닉네임, UUID). 정품 서버는 모장 서버에서 조회."""
+    props = read_props(os.path.join(folder, "server.properties")) if os.path.exists(
+        os.path.join(folder, "server.properties")) else {}
+    if props.get("online-mode", "true").lower() == "true":
+        req = urllib.request.Request(f"https://api.mojang.com/users/profiles/minecraft/{name}",
+                                     headers={"User-Agent": "MCPortHelper"})
+        try:
+            raw = urllib.request.urlopen(req, timeout=8).read()
+        except urllib.error.HTTPError as e:
+            if e.code in (204, 404):
+                raise ValueError(f"'{name}' 정품 계정을 찾을 수 없어요. 닉네임을 확인해 주세요.")
+            raise
+        except (urllib.error.URLError, OSError):
+            raise ValueError("모장 서버에 연결하지 못해 닉네임을 확인할 수 없어요. 인터넷 연결을 확인해 주세요.")
+        if not raw:
+            raise ValueError(f"'{name}' 정품 계정을 찾을 수 없어요. 닉네임을 확인해 주세요.")
+        d = json.loads(raw)
+        return d["name"], str(uuidlib.UUID(d["id"]))
+    h = bytearray(hashlib.md5(("OfflinePlayer:" + name).encode("utf-8")).digest())
+    h[6] = (h[6] & 0x0F) | 0x30
+    h[8] = (h[8] & 0x3F) | 0x80
+    return name, str(uuidlib.UUID(bytes=bytes(h)))
+
+
+def players_snapshot(folder, rc):
+    props = read_props(os.path.join(folder, "server.properties")) if os.path.exists(
+        os.path.join(folder, "server.properties")) else {}
+    online = []
+    if rc:
+        try:
+            out = rc.cmd("list")
+            if ":" in out:
+                online = [n.strip() for n in out.split(":", 1)[1].split(",") if n.strip()]
+        except Exception:
+            pass
+    return {
+        "whitelist_on": props.get("white-list", "false").lower() == "true",
+        "whitelist": sorted((e.get("name", "") for e in read_json_list(folder, "whitelist.json")), key=str.lower),
+        "ops": sorted(({"name": e.get("name", ""), "level": e.get("level", 4)}
+                       for e in read_json_list(folder, "ops.json")), key=lambda x: x["name"].lower()),
+        "online": online,
+        "online_mode": props.get("online-mode", "true").lower() == "true",
+    }
+
+
+def api_players(body):
+    folder = server_folder(body)
+    port = get_port(body)
+    running = local_server_running(port)
+    rc = rcon_open(folder) if running else None
+    try:
+        if running and rc:
+            mode, msg = "rcon", "서버가 켜져 있어요. 바꾸는 즉시 적용돼요."
+        elif running:
+            mode = "restart"
+            msg = ("서버가 켜져 있지만 원격 관리(RCON)가 꺼져 있어서 프로그램에서 바꿀 수 없어요. "
+                   "'원격 관리 켜기'를 누른 뒤 서버를 한 번 재시작해 주세요.")
+        else:
+            mode, msg = "file", "서버가 꺼져 있어요. 설정 파일을 직접 고치고, 다음에 서버를 켤 때 적용돼요."
+        return {"mode": mode, "msg": msg, **players_snapshot(folder, rc)}
+    finally:
+        if rc:
+            rc.close()
+
+
+def api_player_action(body):
+    folder = server_folder(body)
+    port = get_port(body)
+    action = body.get("action")
+    name = (body.get("name") or "").strip()
+    if action in ("wl_add", "wl_remove", "op", "deop", "kick") and not NAME_RE.match(name):
+        raise ValueError("닉네임은 영어·숫자·밑줄(_) 3~16자로 입력해 주세요.")
+
+    running = local_server_running(port)
+    rc = rcon_open(folder) if running else None
+    try:
+        if rc:
+            command = {"wl_add": f"whitelist add {name}", "wl_remove": f"whitelist remove {name}",
+                       "wl_on": "whitelist on", "wl_off": "whitelist off",
+                       "op": f"op {name}", "deop": f"deop {name}", "kick": f"kick {name}",
+                       "stop": "stop"}.get(action)
+            if not command:
+                raise ValueError("알 수 없는 동작")
+            out = rc.cmd(command)
+            if action == "wl_on":
+                rc.cmd("whitelist reload")
+            return {"logs": [("ok", f"/{command} → {out or '완료'}")]}
+        if running:
+            raise ValueError("서버가 켜져 있는 동안에는 원격 관리(RCON)가 켜져 있어야 바꿀 수 있어요. "
+                             "'원격 관리 켜기'를 누른 뒤 서버를 재시작해 주세요.")
+
+        # 서버가 꺼져 있을 때: 파일 직접 수정
+        props_path = os.path.join(folder, "server.properties")
+        if action in ("wl_on", "wl_off"):
+            on = "true" if action == "wl_on" else "false"
+            write_props(props_path, {"white-list": on, "enforce-whitelist": on})
+            return {"logs": [("ok", f"화이트리스트를 {'켰어요' if on == 'true' else '껐어요'}. (서버를 켜면 적용)")]}
+        if action == "stop":
+            raise ValueError("서버가 이미 꺼져 있어요.")
+        if action == "kick":
+            raise ValueError("서버가 꺼져 있어서 내보낼 수 없어요.")
+
+        if action in ("wl_add", "op"):
+            real, uid = lookup_player(folder, name)
+            if action == "wl_add":
+                wl = [e for e in read_json_list(folder, "whitelist.json") if e.get("uuid") != uid]
+                wl.append({"uuid": uid, "name": real})
+                write_json_list(folder, "whitelist.json", wl)
+                return {"logs": [("ok", f"{real} 님을 화이트리스트에 추가했어요.")]}
+            props = read_props(props_path) if os.path.exists(props_path) else {}
+            level = int(props.get("op-permission-level", "4") or 4)
+            ops = [e for e in read_json_list(folder, "ops.json") if e.get("uuid") != uid]
+            ops.append({"uuid": uid, "name": real, "level": level, "bypassesPlayerLimit": False})
+            write_json_list(folder, "ops.json", ops)
+            return {"logs": [("ok", f"{real} 님에게 OP를 줬어요.")]}
+
+        fname = "whitelist.json" if action == "wl_remove" else "ops.json"
+        items = read_json_list(folder, fname)
+        left = [e for e in items if e.get("name", "").lower() != name.lower()]
+        write_json_list(folder, fname, left)
+        what = "화이트리스트에서 뺐어요" if action == "wl_remove" else "OP를 해제했어요"
+        return {"logs": [("ok", f"{name} 님을 {what}." if len(left) < len(items) else f"{name} 님은 목록에 없어요.")]}
+    finally:
+        if rc:
+            rc.close()
+
+
+def api_enable_rcon(body):
+    folder = server_folder(body)
+    changed = rcon_ensure(folder)
+    if not changed:
+        return {"logs": [("ok", "원격 관리(RCON)는 이미 켜져 있어요. 서버가 켜져 있다면 재시작하면 적용돼요.")]}
+    return {"logs": [("ok", "원격 관리(RCON)를 켰어요. 서버를 재시작하면 프로그램에서 바로 관리할 수 있어요. "
+                            "(비밀번호는 자동으로 정했고, RCON 포트는 공유기에서 열지 않아요)")]}
+
+
+
 ROUTES = {"discover": api_discover, "open": api_open, "close": api_close, "list": api_list,
           "delete": api_delete, "firewall": api_firewall, "test": api_test, "ping": api_ping,
           "pick_folder": api_pick_folder, "check_server": api_check_server, "fix_server": api_fix_server,
           "check_portmap": api_check_portmap, "check_firewall": api_check_firewall,
           "start_server": api_start_server, "check_listen": api_check_listen,
-          "set_option": api_set_option}
+          "set_option": api_set_option, "players": api_players,
+          "player_action": api_player_action, "enable_rcon": api_enable_rcon}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -808,6 +1049,15 @@ td .x:hover{color:var(--red);border-color:var(--red)}
 .hint{color:var(--sub);font-size:13px}
 .btn.big{padding:13px 26px;font-size:16px}
 .chk{display:inline-flex;gap:6px;align-items:center;margin-top:10px;cursor:pointer}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.chip{display:inline-flex;align-items:center;gap:4px;background:#171a1f;border:1px solid var(--line);border-radius:20px;padding:4px 6px 4px 12px;font-size:13px}
+.chip button{background:none;border:0;color:var(--sub);cursor:pointer;font-size:15px;line-height:1;padding:0 4px}
+.chip button:hover{color:var(--red)}
+td .x{margin-left:4px}
+.toggle{display:inline-flex;align-items:center;gap:8px;background:none;border:0;color:var(--sub);font:inherit;font-weight:600;cursor:pointer}
+.toggle i{width:42px;height:24px;border-radius:12px;background:#3a3f48;position:relative;transition:.2s}
+.toggle i::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:.2s}
+.toggle.on{color:#9fe39f}.toggle.on i{background:var(--green)}.toggle.on i::after{left:21px}
 @media(max-width:620px){.grid{grid-template-columns:repeat(2,1fr)}.three{grid-template-columns:1fr}.body{padding-left:16px}}
 </style></head><body><div class="wrap">
 <header><div class="logo"></div><div><h1>마인크래프트 포트 도우미</h1><p>페이퍼 서버를 친구들에게 여는 과정을 하나씩 같이 해요</p></div></header>
@@ -822,7 +1072,7 @@ td .x:hover{color:var(--red);border-color:var(--red)}
  <div class="warn" id="warn"></div>
 </div>
 
-<div class="tabs"><button class="on" data-tab="guide">단계별 가이드</button><button data-tab="manual">직접 관리</button></div>
+<div class="tabs"><button class="on" data-tab="guide">단계별 가이드</button><button data-tab="players">플레이어 관리</button><button data-tab="manual">직접 관리</button></div>
 
 <!-- ================= 단계별 가이드 ================= -->
 <div class="view on" id="v-guide">
@@ -894,6 +1144,33 @@ td .x:hover{color:var(--red);border-color:var(--red)}
  <div class="row" style="margin-top:6px"><button class="btn" id="restart">처음부터 점검</button></div>
 </div>
 
+<!-- ================= 플레이어 관리 ================= -->
+<div class="view" id="v-players">
+ <div class="card">
+  <div class="autorow"><h2 style="margin:0">서버 상태</h2>
+   <div class="row" style="margin:0"><button class="btn sm" id="pRefresh">새로고침</button><button class="btn sm" id="pRcon" style="display:none">원격 관리 켜기</button><button class="btn sm" id="pStop" style="display:none">서버 끄기</button></div></div>
+  <div class="msg" id="pMode"></div>
+ </div>
+
+ <div class="card">
+  <div class="autorow"><div><h2 style="margin:0 0 2px">화이트리스트</h2><span class="hint">켜 두면 목록에 있는 사람만 들어올 수 있어요.</span></div>
+   <button class="toggle" id="wlToggle"><i></i><span>꺼짐</span></button></div>
+  <div class="row" style="margin-top:12px"><input id="wlName" placeholder="마인크래프트 닉네임" maxlength="16"><button class="btn primary" id="wlAdd">추가</button></div>
+  <div class="chips" id="wlList"></div>
+ </div>
+
+ <div class="card">
+  <h2 style="margin:0 0 2px">OP (관리자)</h2><span class="hint">OP는 명령어(게임모드 변경, 텔레포트 등)를 쓸 수 있어요. 믿을 수 있는 사람에게만 주세요.</span>
+  <div class="row" style="margin-top:12px"><input id="opName" placeholder="마인크래프트 닉네임" maxlength="16"><button class="btn primary" id="opAdd">OP 주기</button></div>
+  <table><thead><tr><th>닉네임</th><th>권한 레벨</th><th></th></tr></thead><tbody id="opList"></tbody></table>
+ </div>
+
+ <div class="card" id="onlineCard" style="display:none">
+  <h2>지금 접속 중인 플레이어</h2>
+  <table><tbody id="onList"></tbody></table>
+ </div>
+</div>
+
 <!-- ================= 직접 관리 ================= -->
 <div class="view" id="v-manual">
 <div class="card"><h2>서버 포트</h2>
@@ -946,6 +1223,7 @@ document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{
   document.querySelectorAll(".tabs button").forEach(x=>x.classList.toggle("on",x===b));
   document.querySelectorAll(".view").forEach(v=>v.classList.toggle("on",v.id==="v-"+b.dataset.tab));
   if(b.dataset.tab==="manual") refresh();
+  if(b.dataset.tab==="players") loadPlayers();
 });
 
 /* ---------- 상태 ---------- */
@@ -1168,6 +1446,51 @@ async function runAll(){
   if($("folder").value) await check1();
 }
 withBtn("restart",runAll);
+
+/* ---------- 플레이어 관리 ---------- */
+let pst={};
+function pbody(extra){return Object.assign({folder:$("folder").value,port:gport()},extra||{})}
+function mkBtn(text,cls,fn){const b=document.createElement("button");b.className=cls;b.textContent=text;b.onclick=fn;return b}
+async function loadPlayers(){
+  if(!$("folder").value){$("pMode").className="msg bad";$("pMode").textContent="서버 폴더가 지정되지 않았어요. 단계별 가이드 1단계에서 폴더를 먼저 지정해 주세요.";return}
+  const d=await api("players",pbody(),true);
+  if(!d.mode){(d.logs||[]).forEach(([k,m])=>log(m,k));return}
+  pst=d;
+  $("pMode").className="msg "+(d.mode==="rcon"?"ok":d.mode==="restart"?"bad":"run");
+  $("pMode").textContent=(d.mode==="rcon"?"🟢 ":d.mode==="restart"?"🔴 ":"⚪ ")+d.msg+(d.online_mode?"":" (비정품 서버 모드)");
+  $("pRcon").style.display=d.mode==="rcon"?"none":"";
+  $("pStop").style.display=d.mode==="rcon"?"":"none";
+  const t=$("wlToggle"); t.classList.toggle("on",d.whitelist_on); t.querySelector("span").textContent=d.whitelist_on?"켜짐":"꺼짐";
+  const wl=$("wlList"); wl.innerHTML="";
+  if(!d.whitelist.length) wl.innerHTML='<span class="hint">아직 아무도 없어요</span>';
+  d.whitelist.forEach(n=>{const c=document.createElement("span");c.className="chip";c.textContent=n;
+    c.appendChild(mkBtn("×","",()=>act("wl_remove",n)));wl.appendChild(c)});
+  const ol=$("opList"); ol.innerHTML="";
+  if(!d.ops.length) ol.innerHTML='<tr><td colspan="3" class="empty">OP가 없어요</td></tr>';
+  d.ops.forEach(o=>{const tr=document.createElement("tr");
+    tr.innerHTML="<td>"+esc(o.name)+"</td><td>"+o.level+"</td>";
+    const td=document.createElement("td");td.appendChild(mkBtn("해제","x",()=>act("deop",o.name)));tr.appendChild(td);ol.appendChild(tr)});
+  $("onlineCard").style.display=d.mode==="rcon"?"":"none";
+  const on=$("onList"); on.innerHTML="";
+  if(!d.online.length) on.innerHTML='<tr><td class="empty">접속 중인 사람이 없어요</td></tr>';
+  d.online.forEach(n=>{const tr=document.createElement("tr");const a=document.createElement("td");a.textContent=n;tr.appendChild(a);
+    const td=document.createElement("td");td.style.textAlign="right";
+    if(!d.whitelist.some(x=>x.toLowerCase()===n.toLowerCase())) td.appendChild(mkBtn("+ 화이트리스트","x",()=>act("wl_add",n)));
+    if(!d.ops.some(x=>x.name.toLowerCase()===n.toLowerCase())) td.appendChild(mkBtn("+ OP","x",()=>act("op",n)));
+    td.appendChild(mkBtn("내보내기","x",()=>act("kick",n)));
+    tr.appendChild(td);on.appendChild(tr)});
+}
+async function act(action,name){
+  await api("player_action",pbody({action,name}));
+  await sleep(300); loadPlayers();
+}
+function addFrom(inputId,action){return async()=>{const n=$(inputId).value.trim();if(!n)return;await act(action,n);$(inputId).value=""}}
+withBtn("wlAdd",addFrom("wlName","wl_add")); withBtn("opAdd",addFrom("opName","op"));
+$("wlName").onkeydown=e=>{if(e.key==="Enter")$("wlAdd").click()}; $("opName").onkeydown=e=>{if(e.key==="Enter")$("opAdd").click()};
+withBtn("wlToggle",()=>act(pst.whitelist_on?"wl_off":"wl_on",""));
+withBtn("pRefresh",loadPlayers);
+withBtn("pRcon",async()=>{await api("enable_rcon",pbody());loadPlayers()});
+withBtn("pStop",async()=>{if(!confirm("서버를 끌까요? 접속 중인 사람은 모두 나가게 돼요."))return;await act("stop","");setTimeout(loadPlayers,4000)});
 
 /* ---------- 직접 관리 ---------- */
 function form(){return {preset,port:+$("port").value,proto:$("proto").value}}
