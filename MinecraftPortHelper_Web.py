@@ -893,13 +893,154 @@ def api_enable_rcon(body):
 
 
 
+# ---------------------------------------------------------------- 치지직 연동 관리 (JumpMapDonation 플러그인)
+CHZZK_NAME_RE = re.compile(r"^[^\s/\\:*?\"<>|]{1,20}$")
+
+
+def jmd_plugin_dir(folder):
+    d = os.path.join(folder, "plugins", "JumpMapDonation")
+    jar = glob.glob(os.path.join(folder, "plugins", "JumpMapDonation*.jar"))
+    return d if (os.path.isdir(d) or jar) else None
+
+
+def chzzk_offline_accounts(folder):
+    d = jmd_plugin_dir(folder)
+    if not d:
+        return []
+    names = []
+    for p in glob.glob(os.path.join(d, "chzzk", "*.json")):
+        names.append(urllib.parse.unquote(os.path.splitext(os.path.basename(p))[0]))
+    return sorted(names)
+
+
+def chzzk_config_state(folder):
+    """config.yml 의 chzzk 설정이 채워졌는지만 확인 (값은 읽어서 보여주지 않음)"""
+    d = jmd_plugin_dir(folder)
+    path = os.path.join(d, "config.yml") if d else ""
+    if not path or not os.path.exists(path):
+        return {"enabled": False, "has_client": False}
+    enabled = has_id = has_secret = False
+    in_chzzk = False
+    for line in open(path, encoding="utf-8", errors="ignore"):
+        if re.match(r"^chzzk:\s*$", line):
+            in_chzzk = True
+            continue
+        if in_chzzk and re.match(r"^\S", line):
+            in_chzzk = False
+        if not in_chzzk:
+            continue
+        m = re.match(r"^  (enabled|client-id|client-secret):\s*(.*?)\s*(#.*)?$", line)
+        if m:
+            v = m.group(2).strip().strip('"\'')
+            if m.group(1) == "enabled":
+                enabled = v.lower() == "true"
+            elif m.group(1) == "client-id":
+                has_id = bool(v)
+            else:
+                has_secret = bool(v)
+    return {"enabled": enabled, "has_client": has_id and has_secret}
+
+
+def parse_chzzk_status(text):
+    accounts, notes = [], []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("==="):
+            continue
+        if line.startswith("효과 대상:") or " : " not in line:
+            notes.append(line)
+            continue
+        name, rest = line.split(" : ", 1)
+        state = re.split(r" \(| - ", rest, 1)[0]
+        last = re.search(r"\(마지막 후원 ([^)]*)\)", rest)
+        prob = rest.split(" - 문제: ", 1)[1] if " - 문제: " in rest else ""
+        kind = ("ok" if "수신 중" in state else "bad" if "로그인 필요" in state
+                else "run" if ("연결" in state or "시도" in state) else "idle")
+        accounts.append({"name": name, "state": state, "kind": kind,
+                         "last": last.group(1) if last else "", "problem": prob})
+    return accounts, notes
+
+
+def api_chzzk(body):
+    folder = server_folder(body)
+    port = get_port(body)
+    action = body.get("action", "status")
+    if not jmd_plugin_dir(folder):
+        return {"mode": "noplugin", "msg": "이 서버 폴더의 plugins 폴더에 JumpMapDonation 플러그인이 없어요."}
+    cfg = chzzk_config_state(folder)
+    running = local_server_running(port)
+    rc = rcon_open(folder) if running else None
+    if not rc:
+        if running:
+            msg = ("서버가 켜져 있지만 원격 관리(RCON)가 꺼져 있어요. '플레이어 관리' 탭에서 "
+                   "'원격 관리 켜기'를 누른 뒤 서버를 재시작해 주세요.")
+            mode = "restart"
+        else:
+            msg = "서버가 꺼져 있어요. 서버를 켜면 연결 상태를 보고 로그인·시작·테스트를 할 수 있어요."
+            mode = "off"
+        return {"mode": mode, "msg": msg, "config": cfg,
+                "accounts": [{"name": n, "state": "서버 꺼짐", "kind": "idle", "last": "", "problem": ""}
+                             for n in chzzk_offline_accounts(folder)], "notes": []}
+    try:
+        name = (body.get("name") or "").strip()
+        logs, extra = [], {}
+        if action in ("login", "logincode", "logout") or (action in ("start", "stop") and name):
+            if not CHZZK_NAME_RE.match(name):
+                raise ValueError("이름은 띄어쓰기 없이 20자 이내로 입력해 주세요. (예: 철수)")
+        if action == "login":
+            out = rc.cmd(f"jmchzzk login {name}")
+            m = re.search(r"https?://\S+", out)
+            if not m:
+                raise ValueError(out or "로그인 주소를 받지 못했어요.")
+            extra = {"url": m.group(0),
+                     "local_ok": "자동으로 완료" in out,
+                     "detail": [l for l in out.splitlines() if l.startswith("- ") and "다른 PC" not in l]}
+            logs.append(("ok", f"[{name}] 로그인 주소를 만들었어요. (15분 안에 로그인해 주세요)"))
+        elif action == "logincode":
+            url = (body.get("url") or "").strip()
+            if not url.startswith("http") or " " in url:
+                raise ValueError("로그인 후 주소창에 있던 주소 전체(http로 시작)를 붙여 넣어 주세요.")
+            out = rc.cmd(f"jmchzzk logincode {name} {url}")
+            logs.append(("ok" if "처리 중" in out else "bad", f"[{name}] {out}"))
+        elif action in ("start", "stop", "logout"):
+            out = rc.cmd(f"jmchzzk {action} {name}".strip())
+            logs.append(("ok", out))
+        elif action == "test":
+            amount = int(body.get("amount") or 0)
+            if amount <= 0:
+                raise ValueError("금액을 숫자로 입력해 주세요.")
+            nick = re.sub(r"\s+", "", body.get("nick") or "") or "테스트"
+            out = rc.cmd(f"jmchzzk test {amount} {nick[:20]}")
+            logs.append(("ok", f"후원 테스트 {amount:,}원 → {out}"))
+        elif action == "reload":
+            out = rc.cmd("jmchzzk reload")
+            logs.append(("ok", out))
+        accounts, notes = parse_chzzk_status(rc.cmd("jmchzzk status"))
+        prices = []
+        try:
+            for m in re.finditer(r"-\s*(.+?)\s*\[key: ([^\]]+)\]\s*:\s*(\d+)원", rc.cmd("jmprice list")):
+                prices.append({"name": m.group(1), "key": m.group(2), "amount": int(m.group(3))})
+        except Exception:
+            pass
+        if accounts == [] and notes and ("준비되지" in notes[0] or "client-id" in notes[0]):
+            mode, msg = "notready", notes[0]
+            notes = []
+        else:
+            mode, msg = "rcon", "서버에 연결됐어요. 바꾸는 즉시 적용돼요."
+        return {"mode": mode, "msg": msg, "config": cfg, "accounts": accounts, "notes": notes,
+                "prices": prices, "logs": logs, **extra}
+    finally:
+        rc.close()
+
+
+
 ROUTES = {"discover": api_discover, "open": api_open, "close": api_close, "list": api_list,
           "delete": api_delete, "firewall": api_firewall, "test": api_test, "ping": api_ping,
           "pick_folder": api_pick_folder, "check_server": api_check_server, "fix_server": api_fix_server,
           "check_portmap": api_check_portmap, "check_firewall": api_check_firewall,
           "start_server": api_start_server, "check_listen": api_check_listen,
           "set_option": api_set_option, "players": api_players,
-          "player_action": api_player_action, "enable_rcon": api_enable_rcon}
+          "player_action": api_player_action, "enable_rcon": api_enable_rcon, "chzzk": api_chzzk}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -985,7 +1126,7 @@ header p{margin:0;color:var(--sub);font-size:13px}
 @keyframes blink{50%{opacity:.3}}
 .warn{display:none;margin-top:12px;padding:10px 12px;border-radius:8px;background:rgba(229,83,75,.12);border:1px solid rgba(229,83,75,.4);color:#f3b1ac;font-size:13px}
 .tabs{display:flex;gap:6px;margin-bottom:14px}
-.tabs button{flex:1;background:var(--card);border:1px solid var(--line);color:var(--sub);border-radius:10px;padding:10px;font:inherit;font-weight:600;cursor:pointer}
+.tabs{flex-wrap:wrap}.tabs button{flex:1;min-width:120px;background:var(--card);border:1px solid var(--line);color:var(--sub);border-radius:10px;padding:10px;font:inherit;font-weight:600;cursor:pointer}
 .tabs button.on{color:var(--text);border-color:var(--accent);background:rgba(92,201,92,.08)}
 .view{display:none}.view.on{display:block}
 /* 단계 */
@@ -1072,7 +1213,7 @@ td .x{margin-left:4px}
  <div class="warn" id="warn"></div>
 </div>
 
-<div class="tabs"><button class="on" data-tab="guide">단계별 가이드</button><button data-tab="players">플레이어 관리</button><button data-tab="manual">직접 관리</button></div>
+<div class="tabs"><button class="on" data-tab="guide">단계별 가이드</button><button data-tab="players">플레이어 관리</button><button data-tab="chzzk">치지직 연동</button><button data-tab="manual">직접 관리</button></div>
 
 <!-- ================= 단계별 가이드 ================= -->
 <div class="view on" id="v-guide">
@@ -1171,6 +1312,47 @@ td .x{margin-left:4px}
  </div>
 </div>
 
+<!-- ================= 치지직 연동 ================= -->
+<div class="view" id="v-chzzk">
+ <div class="card">
+  <div class="autorow"><div><h2 style="margin:0 0 2px">치지직 연동 (JumpMapDonation)</h2><span class="hint">스트리머 계정을 연결해 두면 후원이 오는 즉시 점프맵에 효과가 걸려요.</span></div>
+   <div class="row" style="margin:0"><button class="btn sm" id="czRefresh">새로고침</button><button class="btn sm" id="czReload">설정 다시 불러오기</button></div></div>
+  <div class="msg" id="czMode"></div>
+  <div class="tip" id="czCfg" style="display:none"></div>
+ </div>
+
+ <div class="card">
+  <div class="autorow"><h2 style="margin:0">연결된 스트리머</h2>
+   <div class="row" style="margin:0"><button class="btn sm" id="czStartAll">전체 시작</button><button class="btn sm" id="czStopAll">전체 멈춤</button></div></div>
+  <table style="margin-top:8px"><thead><tr><th>이름</th><th>상태</th><th>마지막 후원</th><th></th></tr></thead><tbody id="czList"></tbody></table>
+  <div class="tip" id="czNotes" style="display:none"></div>
+ </div>
+
+ <div class="card">
+  <h2 style="margin:0 0 2px">스트리머 추가 (로그인)</h2><span class="hint">이름은 구분용이에요. 스트리머마다 한 번만 로그인하면 돼요. (토큰은 30일 동안 유지)</span>
+  <div class="row" style="margin-top:12px"><input id="czName" placeholder="이름 (예: 철수)" maxlength="20"><button class="btn primary" id="czLogin">로그인 주소 만들기</button></div>
+  <div id="czLoginBox" style="display:none">
+   <div class="addr" style="text-align:left">
+    <div style="font-size:13px;color:var(--sub);margin-bottom:6px"><span id="czLoginName" style="font-weight:700;color:var(--text)"></span> 님의 치지직 로그인 주소 (15분 안에 사용)</div>
+    <input id="czUrl" readonly style="width:100%;font-family:Consolas,monospace;font-size:12px">
+    <div class="row" style="margin:8px 0 0"><button class="btn primary sm" id="czOpen">이 PC에서 열기</button><button class="btn sm" id="czCopyUrl">주소 복사 (다른 사람에게 보내기)</button></div>
+   </div>
+   <div class="tip"><b>서버 PC의 스트리머</b>: "이 PC에서 열기" → 치지직 로그인 → 권한 허용. 끝나면 자동으로 연결돼요.<br>
+   <b>다른 PC의 스트리머</b>: 주소를 복사해서 보내 주세요. 그 사람이 로그인하고 권한을 허용하면 "연결할 수 없음" 페이지가 떠도 괜찮아요.
+   그 페이지의 <b>주소창 주소 전체</b>를 받아서 아래에 붙여 넣으세요.</div>
+   <div class="row" style="margin-top:10px"><input id="czCode" class="path" placeholder="http://localhost:8080/callback?code=... 주소 전체 붙여넣기"><button class="btn primary" id="czCodeGo">로그인 마무리</button></div>
+   <div class="msg" id="czWait"></div>
+  </div>
+ </div>
+
+ <div class="card">
+  <h2 style="margin:0 0 2px">후원 테스트</h2><span class="hint">실제 후원 없이, 후원이 온 것처럼 효과를 걸어 봐요. (서버에 접속한 사람 모두에게 적용돼요)</span>
+  <div class="row" style="margin-top:12px"><input id="czAmount" class="pnum" type="number" min="1" placeholder="금액" style="width:120px"><label>원</label>
+   <input id="czNick" placeholder="후원자 닉네임 (선택)" maxlength="20"><button class="btn primary" id="czTest">테스트</button></div>
+  <div class="row" id="czPresets"></div>
+ </div>
+</div>
+
 <!-- ================= 직접 관리 ================= -->
 <div class="view" id="v-manual">
 <div class="card"><h2>서버 포트</h2>
@@ -1224,6 +1406,7 @@ document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{
   document.querySelectorAll(".view").forEach(v=>v.classList.toggle("on",v.id==="v-"+b.dataset.tab));
   if(b.dataset.tab==="manual") refresh();
   if(b.dataset.tab==="players") loadPlayers();
+  if(b.dataset.tab==="chzzk") cz("status",{},true);
 });
 
 /* ---------- 상태 ---------- */
@@ -1491,6 +1674,84 @@ withBtn("wlToggle",()=>act(pst.whitelist_on?"wl_off":"wl_on",""));
 withBtn("pRefresh",loadPlayers);
 withBtn("pRcon",async()=>{await api("enable_rcon",pbody());loadPlayers()});
 withBtn("pStop",async()=>{if(!confirm("서버를 끌까요? 접속 중인 사람은 모두 나가게 돼요."))return;await act("stop","");setTimeout(loadPlayers,4000)});
+
+/* ---------- 치지직 연동 ---------- */
+let czWaitFor="", czWaitUntil=0, czTimer=null;
+function czPresets(prices){
+  const box=$("czPresets"); box.innerHTML="";
+  (prices||[]).forEach(p=>box.appendChild(mkBtn(p.name+" "+p.amount.toLocaleString()+"원","btn sm",()=>{$("czAmount").value=p.amount})));
+}
+async function cz(action,extra,quiet){
+  if(!$("folder").value){$("czMode").className="msg bad";$("czMode").textContent="서버 폴더가 지정되지 않았어요. 단계별 가이드 1단계에서 폴더를 먼저 지정해 주세요.";return null}
+  const d=await api("chzzk",pbody(Object.assign({action},extra||{})),quiet);
+  if(!d.mode) return d;
+  const icon={rcon:"🟢 ",off:"⚪ ",restart:"🔴 ",notready:"🟡 ",noplugin:"🔴 "}[d.mode]||"";
+  $("czMode").className="msg "+({rcon:"ok",off:"run",notready:"run"}[d.mode]||"bad");
+  $("czMode").textContent=icon+d.msg;
+  const c=d.config||{}, tips=[];
+  if(d.mode!=="noplugin"){
+    if(!c.has_client) tips.push("config.yml의 chzzk.client-id / client-secret이 비어 있어요. 치지직 개발자 센터에서 앱을 등록하고 값을 넣어 주세요.");
+    if(!c.enabled) tips.push("config.yml의 chzzk.enabled가 true가 아니에요. true로 바꾼 뒤 '설정 다시 불러오기'를 눌러 주세요.");
+  }
+  $("czCfg").innerHTML=tips.map(esc).join("<br>"); $("czCfg").style.display=tips.length?"block":"none";
+  const live=d.mode==="rcon";
+  ["czLogin","czCodeGo","czTest","czStartAll","czStopAll"].forEach(id=>$(id).disabled=!live);
+  $("czReload").disabled=!(live||d.mode==="notready");
+  if(d.prices&&d.prices.length) czPresets(d.prices);
+  const tb=$("czList"); tb.innerHTML="";
+  const accs=d.accounts||[];
+  if(!accs.length) tb.innerHTML='<tr><td colspan="4" class="empty">연결된 스트리머가 없어요. 아래에서 추가해 주세요.</td></tr>';
+  accs.forEach(a=>{
+    const tr=document.createElement("tr");
+    const dot={ok:"ok",bad:"bad",run:"wait"}[a.kind]||"";
+    tr.innerHTML="<td><b>"+esc(a.name)+"</b></td><td><i class='dot "+dot+"'></i>"+esc(a.state)+(a.problem?"<br><span class='hint'>"+esc(a.problem)+"</span>":"")+"</td><td>"+esc(a.last||"-")+"</td>";
+    const td=document.createElement("td"); td.style.textAlign="right"; td.style.whiteSpace="nowrap";
+    if(live){
+      if(a.kind==="bad") td.appendChild(mkBtn("다시 로그인","x",()=>{$("czName").value=a.name;$("czLogin").click()}));
+      else if(a.kind==="idle") td.appendChild(mkBtn("시작","x",()=>cz("start",{name:a.name})));
+      else td.appendChild(mkBtn("멈춤","x",()=>cz("stop",{name:a.name})));
+      td.appendChild(mkBtn("삭제","x",()=>{if(confirm("'"+a.name+"' 의 로그인 정보를 지울까요? 다시 쓰려면 로그인을 새로 해야 해요."))cz("logout",{name:a.name})}));
+    }
+    tr.appendChild(td); tb.appendChild(tr);
+  });
+  const notes=d.notes||[]; $("czNotes").innerHTML=notes.map(esc).join("<br>"); $("czNotes").style.display=notes.length?"block":"none";
+  if(czWaitFor){
+    const a=accs.find(x=>x.name===czWaitFor);
+    if(a&&a.kind!=="bad"){ $("czWait").className="msg ok"; $("czWait").textContent="✅ "+czWaitFor+" 님 연결 완료! ("+a.state+")"; log(czWaitFor+" 치지직 연결 완료","ok"); czStopWait(); }
+  }
+  return d;
+}
+function czStopWait(){czWaitFor="";if(czTimer){clearInterval(czTimer);czTimer=null}}
+function czStartWait(name){
+  czStopWait(); czWaitFor=name; czWaitUntil=Date.now()+15*60*1000;
+  $("czWait").className="msg run"; $("czWait").textContent="⏳ "+name+" 님의 로그인을 기다리는 중... (로그인이 끝나면 자동으로 표시돼요)";
+  czTimer=setInterval(async()=>{
+    if(Date.now()>czWaitUntil){$("czWait").className="msg bad";$("czWait").textContent="15분이 지나 로그인 주소가 만료됐어요. 다시 만들어 주세요.";czStopWait();return}
+    await cz("status",{},true);
+  },3000);
+}
+withBtn("czLogin",async()=>{
+  const name=$("czName").value.trim(); if(!name){log("이름을 입력해 주세요.","bad");return}
+  const d=await cz("login",{name}); if(!d||!d.url) return;
+  $("czLoginName").textContent=name; $("czUrl").value=d.url; $("czCode").value="";
+  $("czLoginBox").style.display="block"; czStartWait(name);
+});
+$("czName").onkeydown=e=>{if(e.key==="Enter")$("czLogin").click()};
+$("czOpen").onclick=()=>window.open($("czUrl").value,"_blank");
+$("czCopyUrl").onclick=async()=>{try{await navigator.clipboard.writeText($("czUrl").value);log("로그인 주소를 복사했어요. 그 스트리머에게 보내 주세요.","ok")}catch(e){$("czUrl").select()}};
+withBtn("czCodeGo",async()=>{
+  const name=$("czLoginName").textContent||$("czName").value.trim(), url=$("czCode").value.trim();
+  if(!url){log("주소를 붙여 넣어 주세요.","bad");return}
+  await cz("logincode",{name,url}); if(!czWaitFor) czStartWait(name);
+});
+withBtn("czTest",async()=>{
+  const amount=+$("czAmount").value; if(!amount){log("금액을 입력해 주세요.","bad");return}
+  await cz("test",{amount,nick:$("czNick").value});
+});
+withBtn("czRefresh",()=>cz("status",{},true));
+withBtn("czReload",()=>cz("reload"));
+withBtn("czStartAll",()=>cz("start"));
+withBtn("czStopAll",()=>cz("stop"));
 
 /* ---------- 직접 관리 ---------- */
 function form(){return {preset,port:+$("port").value,proto:$("proto").value}}
