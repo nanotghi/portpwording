@@ -514,17 +514,19 @@ def update_cfg(**kw):
     save_cfg(cfg)
 
 
-def api_pick_folder(_):
+def api_pick_folder(body):
     if os.name != "nt":
         return {"path": "", "logs": [("bad", "폴더 선택 창은 윈도우에서만 돼요. 경로를 직접 입력해 주세요.")]}
     ps = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
           "Add-Type -AssemblyName System.Windows.Forms;"
           "$f=New-Object System.Windows.Forms.FolderBrowserDialog;"
-          "$f.Description='페이퍼 서버 폴더(paper.jar가 있는 폴더)를 선택하세요';"
+          "$f.Description=$env:PICK_TITLE;"
           "$o=New-Object System.Windows.Forms.Form -Property @{TopMost=$true};"
           "if($f.ShowDialog($o) -eq 'OK'){$f.SelectedPath}")
     try:
-        r = run_hidden(["powershell", "-NoProfile", "-STA", "-Command", ps], timeout=600, encoding="utf-8")
+        env = dict(os.environ, PICK_TITLE=(body or {}).get("title") or "페이퍼 서버 폴더(paper.jar가 있는 폴더)를 선택하세요")
+        r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps], capture_output=True, text=True,
+                           creationflags=NO_WINDOW, timeout=600, encoding="utf-8", errors="ignore", env=env)
         return {"path": (r.stdout or "").strip()}
     except Exception as e:
         return {"path": "", "logs": [("bad", f"폴더 선택 창을 열지 못했어요: {e}")]}
@@ -1034,13 +1036,312 @@ def api_chzzk(body):
 
 
 
+# ---------------------------------------------------------------- 후원 순위 오버레이 (예전 server.ps1 을 옮긴 것)
+import shutil
+
+RANK_PORT = 8791         # 조작 화면 + 내 OBS (이 PC에서만)
+RANK_PUBLIC_PORT = 8792  # 읽기 전용 오버레이 (공유 링크가 닿는 유일한 포트)
+RANK_RELAY_RE = re.compile(r"^/(auth|open)/v1/[A-Za-z0-9/_\-?=&%.,~]*$")
+RANK_STORE_RE = re.compile(r"^/api/store/(state|secret|lease|public)$")
+RANK = {"servers": [], "tunnel": None, "downloading": False, "share_error": False, "error": ""}
+RANK_LOCK = threading.Lock()
+
+
+def resource_dir():
+    return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+
+def rank_pages_dir():
+    return os.path.join(resource_dir(), "donation_rank")
+
+
+def rank_data_dir():
+    d = os.path.join(base_dir(), "donation_rank_data")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def rank_running():
+    return bool(RANK["servers"])
+
+
+class RankHandler(BaseHTTPRequestHandler):
+    public = False
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, data, ctype="application/json; charset=utf-8"):
+        STATE["last_ping"] = time.time()  # 조작 화면이나 OBS가 열려 있는 동안 프로그램이 꺼지지 않게
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            pass
+
+    def _page(self, name):
+        with open(os.path.join(rank_pages_dir(), name), "rb") as f:
+            self._send(200, f.read(), "text/html; charset=utf-8")
+
+    def _public_json(self):
+        path = os.path.join(rank_data_dir(), "public.json")
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                self._send(200, f.read())
+        else:
+            self._send(200, "null")
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n > 0 else b""
+
+    def do_GET(self):
+        self.route("GET")
+
+    def do_POST(self):
+        self.route("POST")
+
+    def route(self, method):
+        path = urllib.parse.urlsplit(self.path).path
+        if self.public:  # 공유 링크용: 오버레이 보기만 가능
+            if method != "GET":
+                return self._send(405, "{}")
+            if path == "/overlay":
+                return self._page("overlay.html")
+            if path == "/api/public":
+                return self._public_json()
+            return self._send(404, "{}")
+
+        pages = {"/": "control.html", "/overlay": "overlay.html", "/callback": "callback.html"}
+        if method == "GET" and path in pages:
+            return self._page(pages[path])
+        # 다른 웹사이트가 이 프로그램을 건드리지 못하게 하는 표시
+        if path.startswith("/api/") and self.headers.get("X-Local") != "1":
+            return self._send(403, "{}")
+        if path == "/api/public":
+            return self._public_json()
+        if path == "/api/share":
+            if method == "POST":
+                body = self._body()
+                if self.headers.get("X-Action") == "stop":
+                    rank_stop_share()
+                else:
+                    rank_start_share()
+            return self._send(200, json.dumps(rank_share_state()))
+        if path == "/api/relay":
+            return self._relay(method)
+        m = RANK_STORE_RE.match(path)
+        if m:
+            f = os.path.join(rank_data_dir(), m.group(1) + ".json")
+            if method == "POST":
+                data = self._body()
+                with RANK_LOCK:
+                    with open(f + ".tmp", "wb") as out:
+                        out.write(data)
+                    os.replace(f + ".tmp", f)
+                return self._send(200, "{}")
+            if os.path.exists(f):
+                with open(f, "rb") as fh:
+                    return self._send(200, fh.read())
+            return self._send(200, "null")
+        self._send(404, "{}")
+
+    def _relay(self, method):
+        target = self.headers.get("X-Path") or ""
+        if not RANK_RELAY_RE.match(target):
+            return self._send(400, '{"code":400,"message":"bad path"}')
+        headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 DonationRank"}
+        if self.headers.get("X-Token"):
+            headers["Authorization"] = "Bearer " + self.headers["X-Token"]
+        if self.headers.get("X-Client-Id"):
+            headers["Client-Id"] = self.headers["X-Client-Id"]
+            headers["Client-Secret"] = self.headers.get("X-Client-Secret", "")
+        body = self._body() if method == "POST" else None
+        req = urllib.request.Request("https://openapi.chzzk.naver.com" + target, data=body,
+                                     headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=8) as r:
+                return self._send(r.status, r.read())
+        except urllib.error.HTTPError as e:
+            return self._send(e.code, e.read() or b"{}")
+        except Exception:
+            return self._send(502, '{"code":502,"message":"CHZZK API unreachable"}')
+
+
+class RankPublicHandler(RankHandler):
+    public = True
+
+
+class _Srv6(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def rank_start():
+    if rank_running():
+        return {"logs": [("ok", "후원 순위가 이미 켜져 있어요.")]}
+    servers = []
+    try:
+        servers.append(ThreadingHTTPServer(("127.0.0.1", RANK_PORT), RankHandler))
+        servers.append(ThreadingHTTPServer(("127.0.0.1", RANK_PUBLIC_PORT), RankPublicHandler))
+    except OSError:
+        for s in servers:
+            s.server_close()
+        raise ValueError(f"{RANK_PORT}/{RANK_PUBLIC_PORT}번 포트를 열 수 없어요. 예전 start.bat(검은 창)이나 "
+                         "다른 포트 도우미 창에서 후원 순위가 이미 켜져 있을 수 있어요. 그 창을 닫고 다시 시도해 주세요.")
+    # 브라우저가 localhost 를 IPv6(::1)로 찾는 경우도 받기 (실패해도 괜찮음)
+    for port, h in ((RANK_PORT, RankHandler), (RANK_PUBLIC_PORT, RankPublicHandler)):
+        try:
+            servers.append(_Srv6(("::1", port), h))
+        except OSError:
+            pass
+    for s in servers:
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    RANK["servers"] = servers
+    return {"logs": [("ok", "후원 순위를 켰어요. 조작 화면: http://localhost:8791/")]}
+
+
+def rank_stop():
+    rank_stop_share()
+    for s in RANK["servers"]:
+        try:
+            s.shutdown()
+            s.server_close()
+        except Exception:
+            pass
+    RANK["servers"] = []
+    return {"logs": [("ok", "후원 순위를 껐어요.")]}
+
+
+# ---- 공유 링크: Cloudflare 빠른 터널을 읽기 전용 포트에 연결
+def _cloudflared():
+    return os.path.join(rank_data_dir(), "cloudflared.exe")
+
+
+def _tunnel_log():
+    return os.path.join(rank_data_dir(), "tunnel.log")
+
+
+def _start_tunnel():
+    try:
+        os.remove(_tunnel_log())
+    except OSError:
+        pass
+    err = open(_tunnel_log(), "wb")
+    out = open(os.path.join(rank_data_dir(), "tunnel-out.log"), "wb")
+    RANK["tunnel"] = subprocess.Popen(
+        [_cloudflared(), "tunnel", "--no-autoupdate", "--url", f"http://localhost:{RANK_PUBLIC_PORT}",
+         "--http-host-header", f"localhost:{RANK_PUBLIC_PORT}"],
+        stdout=out, stderr=err, creationflags=NO_WINDOW)
+
+
+def _download_then_start():
+    part = _cloudflared() + ".part"
+    try:
+        url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+        req = urllib.request.Request(url, headers={"User-Agent": "MCPortHelper"})
+        with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as f:
+            shutil.copyfileobj(r, f)
+        os.replace(part, _cloudflared())
+        _start_tunnel()
+    except Exception:
+        RANK["share_error"] = True
+    finally:
+        RANK["downloading"] = False
+
+
+def rank_start_share():
+    RANK["share_error"] = False
+    if RANK["downloading"]:
+        return
+    t = RANK["tunnel"]
+    if t and t.poll() is None:
+        return
+    try:
+        if os.path.exists(_cloudflared()):
+            _start_tunnel()
+        else:
+            RANK["downloading"] = True
+            threading.Thread(target=_download_then_start, daemon=True).start()
+    except Exception:
+        RANK["share_error"] = True
+
+
+def rank_stop_share():
+    t = RANK["tunnel"]
+    if t and t.poll() is None:
+        try:
+            t.kill()
+        except Exception:
+            pass
+    RANK["tunnel"] = None
+    RANK["share_error"] = False
+
+
+def rank_share_state():
+    if RANK["downloading"]:
+        return {"state": "downloading"}
+    if RANK["share_error"]:
+        return {"state": "error"}
+    t = RANK["tunnel"]
+    if not t:
+        return {"state": "idle"}
+    if t.poll() is not None:
+        return {"state": "error"}
+    try:
+        with open(_tunnel_log(), encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+    except OSError:
+        text = ""
+    m = re.search(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", text)
+    if m:
+        return {"state": "ready", "url": m.group(0) + "/overlay"}
+    return {"state": "starting"}
+
+
+def api_rank(body):
+    action = body.get("action", "status")
+    logs = []
+    if action == "start":
+        logs = rank_start()["logs"]
+    elif action == "stop":
+        logs = rank_stop()["logs"]
+    elif action == "auto":
+        update_cfg(rank_auto=bool(body.get("value")))
+    elif action == "import":
+        src = (body.get("folder") or "").strip().strip('"')
+        cand = [src, os.path.join(src, "data")]
+        found = next((c for c in cand if c and os.path.exists(os.path.join(c, "secret.json"))), None)
+        if not found:
+            raise ValueError("그 폴더에서 예전 설정(data 폴더의 secret.json)을 찾지 못했어요. "
+                             "start.bat이 있던 폴더를 골라 주세요.")
+        if rank_running():
+            raise ValueError("후원 순위를 먼저 끈 다음 가져와 주세요.")
+        n = 0
+        for name in ("state.json", "secret.json", "public.json"):
+            p = os.path.join(found, name)
+            if os.path.exists(p):
+                shutil.copy2(p, os.path.join(rank_data_dir(), name))
+                n += 1
+        logs = [("ok", f"예전 설정 {n}개 파일을 가져왔어요. (치지직 앱 설정, 참가자 연결, 점수)")]
+    has_secret = os.path.exists(os.path.join(rank_data_dir(), "secret.json"))
+    return {"running": rank_running(), "share": rank_share_state(), "has_setup": has_secret,
+            "auto": bool(load_cfg().get("rank_auto")), "logs": logs}
+
+
+
 ROUTES = {"discover": api_discover, "open": api_open, "close": api_close, "list": api_list,
           "delete": api_delete, "firewall": api_firewall, "test": api_test, "ping": api_ping,
           "pick_folder": api_pick_folder, "check_server": api_check_server, "fix_server": api_fix_server,
           "check_portmap": api_check_portmap, "check_firewall": api_check_firewall,
           "start_server": api_start_server, "check_listen": api_check_listen,
           "set_option": api_set_option, "players": api_players,
-          "player_action": api_player_action, "enable_rcon": api_enable_rcon, "chzzk": api_chzzk}
+          "player_action": api_player_action, "enable_rcon": api_enable_rcon, "chzzk": api_chzzk, "rank": api_rank}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1097,8 +1398,16 @@ def main():
     except Exception:
         pass  # 콘솔 없는 exe로 실행할 때
     threading.Thread(target=watchdog, args=(server,), daemon=True).start()
+    if load_cfg().get("rank_auto"):
+        try:
+            rank_start()
+        except Exception:
+            pass
     threading.Timer(0.5, lambda: webbrowser.open(url)).start()
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        rank_stop()
 
 
 PAGE = r"""<!DOCTYPE html>
@@ -1213,7 +1522,7 @@ td .x{margin-left:4px}
  <div class="warn" id="warn"></div>
 </div>
 
-<div class="tabs"><button class="on" data-tab="guide">단계별 가이드</button><button data-tab="players">플레이어 관리</button><button data-tab="chzzk">치지직 연동</button><button data-tab="manual">직접 관리</button></div>
+<div class="tabs"><button class="on" data-tab="guide">단계별 가이드</button><button data-tab="players">플레이어 관리</button><button data-tab="chzzk">치지직 연동</button><button data-tab="rank">후원 순위</button><button data-tab="manual">직접 관리</button></div>
 
 <!-- ================= 단계별 가이드 ================= -->
 <div class="view on" id="v-guide">
@@ -1353,6 +1662,42 @@ td .x{margin-left:4px}
  </div>
 </div>
 
+<!-- ================= 후원 순위 ================= -->
+<div class="view" id="v-rank">
+ <div class="card">
+  <div class="autorow"><div><h2 style="margin:0 0 2px">합방 후원 순위 오버레이</h2><span class="hint">참가자들이 각자 채널에서 받은 치지직 후원을 합산해 순위를 보여 줘요. (후원 1등이 벌칙)</span></div>
+   <div class="row" style="margin:0"><button class="btn primary" id="rkStart">켜기</button><button class="btn" id="rkStop">끄기</button></div></div>
+  <div class="msg" id="rkState"></div>
+  <label class="chk"><input type="checkbox" id="rkAuto"> 이 프로그램을 켜면 후원 순위도 자동으로 켜기</label>
+ </div>
+
+ <div class="card">
+  <h2>바로가기</h2>
+  <div class="row"><button class="btn primary" id="rkOpen">조작 화면 열기</button><span class="hint">앱 설정, 참가자 연결, 집계 시작·종료는 조작 화면에서 해요.</span></div>
+  <div class="row" style="margin-top:6px"><label style="min-width:118px">내 OBS 브라우저 소스</label><input id="rkObs" readonly value="http://localhost:8791/overlay" style="flex:1;font-family:Consolas,monospace"><button class="btn sm" data-copy="rkObs">복사</button></div>
+  <div class="tip">너비 460, 높이 600으로 넣어 주세요. 다른 참가자용 링크는 조작 화면의 <b>"공유 링크 만들기"</b>로 만들어요. (켤 때마다 바뀌어요)</div>
+  <div class="row" id="rkShareRow" style="margin-top:6px;display:none"><label style="min-width:118px">공유 링크</label><input id="rkShare" readonly style="flex:1;font-family:Consolas,monospace"><button class="btn sm" data-copy="rkShare">복사</button></div>
+ </div>
+
+ <div class="card">
+  <h2>처음 한 번만</h2>
+  <div class="tip" style="margin-top:0">1. 치지직 Developers에서 앱을 만들고 <b>로그인 리디렉션 URL</b>을 <code>http://localhost:8791/callback</code> 으로, 권한은 <b>유저 정보 조회 · 후원 조회</b>로 해 주세요.<br>
+  2. 조작 화면의 "치지직 앱 설정"에 Client ID / Secret을 넣고, 참가자마다 "승인 링크 복사"로 승인을 받아요.<br>
+  3. 참가자에게는 아래 안내문을 같이 보내 주세요.</div>
+  <div class="row" style="margin-top:10px"><button class="btn sm" id="rkGuide">참가자 안내문 복사</button>
+   <button class="btn sm" id="rkImport">예전 start.bat 폴더에서 설정 가져오기</button></div>
+ </div>
+
+ <div class="card">
+  <h2>알아둘 점</h2>
+  <div class="tip" style="margin-top:0">• 조작 화면 창과 이 프로그램이 켜져 있는 동안의 후원만 집계돼요. 빠진 금액은 조작 화면의 "금액 보정"으로 더해 주세요.<br>
+  • 투네이션 같은 외부 후원, 치지직 미션 후원은 자동으로 안 잡힐 수 있어요.<br>
+  • 조작 화면에는 실제 금액이 보여요. 방송 화면에 잡히지 않게 해 주세요.<br>
+  • 치지직 앱 비밀키와 참가자 연결 정보는 이 프로그램 옆 <code>donation_rank_data</code> 폴더에 저장돼요. 다른 사람에게 보내지 마세요.<br>
+  • 조작 화면이나 OBS 오버레이가 열려 있으면, 이 화면을 닫아도 프로그램은 계속 켜져 있어요.</div>
+ </div>
+</div>
+
 <!-- ================= 직접 관리 ================= -->
 <div class="view" id="v-manual">
 <div class="card"><h2>서버 포트</h2>
@@ -1407,6 +1752,7 @@ document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{
   if(b.dataset.tab==="manual") refresh();
   if(b.dataset.tab==="players") loadPlayers();
   if(b.dataset.tab==="chzzk") cz("status",{},true);
+  rkWatch(b.dataset.tab==="rank"); if(b.dataset.tab==="rank") rk("status",{},true);
 });
 
 /* ---------- 상태 ---------- */
@@ -1752,6 +2098,42 @@ withBtn("czRefresh",()=>cz("status",{},true));
 withBtn("czReload",()=>cz("reload"));
 withBtn("czStartAll",()=>cz("start"));
 withBtn("czStopAll",()=>cz("stop"));
+
+/* ---------- 후원 순위 ---------- */
+const RANK_GUIDE=`합방 후원 순위 오버레이 안내예요. 설치할 건 없어요!
+
+[미리 한 번]
+1. 제가 보낸 승인 링크를 열고, 본인 치지직 계정으로 로그인해서 승인해 주세요.
+   (채널 정보와 후원 내역을 조회하는 권한이에요)
+2. 승인하면 "사이트에 연결할 수 없음" 화면이 떠요. 정상이에요.
+3. 그때 주소창에 있는 주소 전체를 복사해서 저한테만 보내 주세요.
+   단체방이나 방송 화면에는 올리지 말아 주세요.
+
+[방송 당일]
+1. 제가 오버레이 링크를 보내 드릴게요.
+2. OBS에서 소스 추가 > 브라우저를 고르고 링크를 넣어 주세요.
+3. 너비 460, 높이 600으로 맞추면 끝이에요.
+   링크는 매번 바뀌니까 당일에 받은 걸로 넣어 주세요.`;
+let rkTimer=null;
+function rkShow(d){
+  if(!d||d.running===undefined) return;
+  const s=$("rkState");
+  if(d.running){s.className="msg ok";s.innerHTML="🟢 켜져 있어요. "+(d.has_setup?"":"<b>처음이면 조작 화면에서 치지직 앱 설정부터 해 주세요.</b>")}
+  else{s.className="msg run";s.textContent="⚪ 꺼져 있어요. '켜기'를 누르면 조작 화면과 OBS 오버레이를 쓸 수 있어요."}
+  $("rkStart").disabled=d.running; $("rkStop").disabled=!d.running; $("rkOpen").disabled=!d.running;
+  $("rkAuto").checked=!!d.auto;
+  const sh=d.share||{};
+  if(sh.state==="ready"){$("rkShare").value=sh.url;$("rkShareRow").style.display="flex"}else $("rkShareRow").style.display="none";
+}
+async function rk(action,extra,quiet){const d=await api("rank",Object.assign({action},extra||{}),quiet);rkShow(d);return d}
+withBtn("rkStart",async()=>{const d=await rk("start");if(d.running) window.open("http://localhost:8791/","_blank")});
+withBtn("rkStop",async()=>{if(!confirm("후원 순위를 끌까요? 끄는 동안 들어온 후원은 집계되지 않아요."))return;await rk("stop")});
+$("rkOpen").onclick=()=>window.open("http://localhost:8791/","_blank");
+$("rkAuto").onchange=()=>rk("auto",{value:$("rkAuto").checked},true);
+document.querySelectorAll("[data-copy]").forEach(b=>b.onclick=async()=>{const v=$(b.dataset.copy).value;try{await navigator.clipboard.writeText(v);log("복사했어요: "+v,"ok")}catch(e){$(b.dataset.copy).select()}});
+$("rkGuide").onclick=async()=>{try{await navigator.clipboard.writeText(RANK_GUIDE);log("참가자 안내문을 복사했어요. 승인 링크와 같이 보내 주세요.","ok")}catch(e){log("복사하지 못했어요.","bad")}};
+withBtn("rkImport",async()=>{const p=await api("pick_folder",{title:"예전 후원 순위 오버레이 폴더(start.bat이 있던 폴더)를 선택하세요"},true);if(!p.path)return;await rk("import",{folder:p.path})});
+function rkWatch(on){clearInterval(rkTimer);rkTimer=on?setInterval(()=>rk("status",{},true),3000):null}
 
 /* ---------- 직접 관리 ---------- */
 function form(){return {preset,port:+$("port").value,proto:$("proto").value}}

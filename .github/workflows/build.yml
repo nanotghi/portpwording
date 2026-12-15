@@ -23,7 +23,7 @@ jobs:
         run: python -m pip install --upgrade pip pyinstaller
 
       - name: Build single exe
-        run: python -m PyInstaller --onefile --noconsole --name MinecraftPortHelper MinecraftPortHelper_Web.py
+        run: python -m PyInstaller --onefile --noconsole --name MinecraftPortHelper --add-data "donation_rank;donation_rank" MinecraftPortHelper_Web.py
 
       - name: Upload exe (Actions 결과물)
         uses: actions/upload-artifact@v4

@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width"><title>후원 순위 조작 화면</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#16151a;color:#f3efe6;font:15px/1.6 'Malgun Gothic','Apple SD Gothic Neo',sans-serif}
+main{max-width:980px;margin:auto;padding:24px 16px 60px}h1{font-size:23px;margin:0 0 16px}h2{font-size:17px;margin:0 0 10px}
+section,details{background:#211f27;border-radius:10px;padding:16px;margin-bottom:14px}summary{font-weight:700;font-size:17px;cursor:pointer}
+button{font:inherit;font-weight:700;border:1px solid #57525f;background:#34313c;color:inherit;border-radius:7px;padding:6px 12px;cursor:pointer;white-space:nowrap}button:hover{background:#45414f}
+button.main{background:#f5c518;border-color:#f5c518;color:#17151b}button.bad{border-color:#d0525d;color:#ffb3b9}button:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:2px solid #f5c518;outline-offset:2px}
+input{font:inherit;background:#121116;color:inherit;border:1px solid #57525f;border-radius:7px;padding:6px 10px;min-width:0}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.grow{flex:1 1 200px}label{display:inline-flex;gap:8px;align-items:center}
+.p{border-top:1px solid #3a3642;padding:12px 0}.p:first-of-type{border:0}.p .bar+.bar{margin-top:8px}
+.st{font-size:14px;color:#c9c2b4}.st.on{color:#7fe0a0}.st.err{color:#ffb3b9}.tot{font-size:19px;font-weight:700;min-width:110px;text-align:right;font-variant-numeric:tabular-nums}
+.pf{width:44px;height:44px;border-radius:50%;padding:0;flex:none;background-size:cover;background-position:center;color:#17151b;font-size:18px}
+.hint{color:#c9c2b4;font-size:14px;margin:6px 0}code{background:#121116;padding:2px 6px;border-radius:4px;user-select:all}
+#log{max-height:240px;overflow:auto;font-size:14px}#phase{font-weight:700;color:#f5c518}
+#msg{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:#f3efe6;color:#17151b;padding:10px 18px;border-radius:8px;font-weight:700;max-width:90vw}#msg:empty{display:none}
+#lock{position:fixed;inset:0;background:#16151a;display:grid;place-content:center;justify-items:center;gap:14px;padding:20px;text-align:center}#lock[hidden]{display:none}
+</style></head><body><main>
+<h1>후원 순위 조작 화면</h1>
+<section><div class="bar"><span id="phase"></span>
+<button class="main" id="start">집계 시작</button><button id="pause">일시정지</button><button id="end">종료하고 벌칙 확정</button><button class="bad" id="reset">0으로 초기화</button></div>
+<p id="gapinfo" style="margin:10px 0 0;font-weight:700"></p>
+<p class="hint">집계 중일 때 들어온 후원만 더합니다. 이 화면을 닫으면 집계도 멈춰요.</p></section>
+<section><h2>참가자</h2><div id="players"></div><div class="bar" style="margin-top:8px"><button id="add">참가자 추가</button><button id="test">테스트 후원 넣기</button></div></section>
+<details id="app"><summary>치지직 앱 설정</summary>
+<p class="hint">치지직 Developers 앱의 로그인 리디렉션 URL에 <code id="redir"></code> 을 그대로 등록하고, 권한은 유저 정보 조회와 후원 조회를 넣어 주세요.</p>
+<div class="bar"><input class="grow" id="cid" type="password" placeholder="Client ID" aria-label="Client ID" autocomplete="off"><input class="grow" id="csec" type="password" placeholder="Client Secret" aria-label="Client Secret" autocomplete="off"><button class="main" id="saveapp">저장</button></div></details>
+<section><h2>오버레이</h2><div class="bar"><label class="grow">제목 <input id="title" class="grow" maxlength="20"></label><label><input type="checkbox" id="showPic"> 프로필 사진 표시</label><label><input type="checkbox" id="showAmount"> 금액 표시</label></div>
+<p class="bar"><label>접전 알림: 1등과 2등 차이가 <input id="gap" type="number" min="0" step="10000" style="width:120px"> 원 미만일 때 (0이면 끔)</label></p>
+<p class="bar"><b>공유 링크</b><button class="main" id="share">공유 링크 만들기</button><button id="sharecopy" hidden>링크 복사</button><button id="sharestop" hidden>공유 끄기</button><span id="sharest" class="st"></span></p>
+<p class="hint">다른 사람은 받은 링크를 자기 OBS 브라우저 소스에 넣으면 됩니다. 처음 만들 때 Cloudflare의 공유 프로그램(cloudflared)을 내려받아요. 링크는 포트 도우미에서 후원 순위를 새로 켤 때마다 바뀝니다.</p>
+<p class="hint">내 OBS 브라우저 소스: <code id="ov"></code> (너비 460, 높이 600)</p></section>
+<section><h2>기록</h2><div id="log"></div></section>
+</main><div id="msg" role="status"></div>
+<div id="lock" hidden><b>조작 화면이 다른 창에서 이미 열려 있어요.</b><span>두 번 집계되지 않도록 한 창에서만 작동합니다.</span><button class="main" id="take">이 창에서 사용</button></div>
+<script>
+const $=id=>document.getElementById(id), API={'X-Local':'1'}, won=n=>n.toLocaleString('ko-KR'), rid=()=>Math.random().toString(36).slice(2,10);
+const COLORS=['#f5c518','#6fd3c7','#f08fb0','#9db4ff','#b5d86a','#ffab6b','#d3a6f2','#e0d9c8'];
+const REDIR=location.origin+'/callback';
+const me=rid(); let active=false, state, secret, conns={}, jobs=[];
+// ---- timers live in a worker so background tabs are not throttled
+const ticker=new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(0),500)'])));
+ticker.onmessage=()=>{const n=Date.now();for(const j of jobs.filter(j=>j.at<=n)){jobs.splice(jobs.indexOf(j),1);j.fn()}};
+const later=(ms,fn)=>{const j={at:Date.now()+ms,fn};jobs.push(j);return j}, cancel=j=>{const i=jobs.indexOf(j);if(i>=0)jobs.splice(i,1)};
+const sleep=ms=>new Promise(r=>later(ms,r));
+// ---- storage
+const load=async k=>{const r=await fetch('/api/store/'+k,{headers:API});if(!r.ok)throw Error('store');return r.json()};
+const put=async(k,v,keepalive)=>{const r=await fetch('/api/store/'+k,{method:'POST',headers:API,body:JSON.stringify(v),keepalive});if(!r.ok)throw Error('store')};
+// what the overlay (and the share link) may see: no log, no real amounts unless they are shown
+function publicView(){
+  const r=state.players.map(p=>p.total).sort((a,b)=>b-a),top=r[0]||0,second=r[1]||0,gap=state.gap??100000;
+  return{title:state.title,phase:state.phase,showAmount:state.showAmount,showPic:!!state.showPic,gap,
+    close:gap>0&&['running','paused'].includes(state.phase)&&second>0&&top>second&&top-second<gap,
+    players:state.players.map(p=>({id:p.id,name:p.name,color:p.color,total:state.showAmount?p.total:top?p.total/top:0,image:state.showPic?p.image:'',custom:state.showPic?p.custom:''}))};
+}
+const pend={};
+async function save(k='state'){ // one writer per file, always writes the newest value
+  if(pend[k]){pend[k]=2;return}
+  pend[k]=1;
+  for(;;){try{await put(k,k==='state'?state:secret);if(k==='state')await put('public',publicView());if(pend[k]===2){pend[k]=1;continue}break}catch{say('저장 실패: 포트 도우미에서 후원 순위가 켜져 있는지 확인해 주세요.');await sleep(2000)}if(!active)break}
+  pend[k]=0;
+}
+let mt;function say(t){$('msg').textContent=t;clearTimeout(mt);mt=setTimeout(()=>$('msg').textContent='',5000)}
+// ---- chzzk api
+async function call(method,path,{token,client,body}={}){
+  const h={...API,'X-Path':path};if(token)h['X-Token']=token;
+  if(client){h['X-Client-Id']=secret.clientId;h['X-Client-Secret']=secret.clientSecret}
+  const r=await fetch('/api/relay',{method,headers:h,body:method==='POST'?JSON.stringify(body||{}):undefined});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok||(j.code&&j.code!==200)){const e=Error(j.message||'HTTP '+r.status);e.status=j.code||r.status;throw e}
+  return j.content??j;
+}
+const keep=(id,t)=>{secret.tokens[id]={access:t.accessToken,refresh:t.refreshToken,exp:Date.now()+Number(t.expiresIn||86400)*1000};return save('secret')};
+async function refresh(id){
+  const t=secret.tokens[id];
+  try{await keep(id,await call('POST','/auth/v1/token',{body:{grantType:'refresh_token',refreshToken:t.refresh,clientId:secret.clientId,clientSecret:secret.clientSecret}}))}
+  catch(e){if(e.status===401||e.status===400)e.reauth=true;throw e}
+}
+async function userCall(id,method,path,body){
+  if(secret.tokens[id].exp-Date.now()<6e5)await refresh(id);
+  try{return await call(method,path,{token:secret.tokens[id].access,body})}
+  catch(e){if(e.status!==401)throw e;await refresh(id);return call(method,path,{token:secret.tokens[id].access,body})}
+}
+// ---- account linking
+function link(p){
+  if(!secret.clientId||!secret.clientSecret){$('app').open=true;say('먼저 치지직 앱 설정을 저장해 주세요.');return null}
+  const st=p.id+'-'+(secret.nonce[p.id]??=rid()+rid());save('secret');
+  return 'https://chzzk.naver.com/account-interlock?'+new URLSearchParams({clientId:secret.clientId,redirectUri:REDIR,state:st});
+}
+async function accept(code,st){
+  const id=(st||'').split('-')[0],p=state.players.find(p=>p.id===id);
+  if(!p||!secret.nonce[id]||st!==id+'-'+secret.nonce[id])return say('이 화면에서 만든 최신 연결 링크가 아니에요. 링크를 다시 보내 주세요.');
+  try{
+    const t=await call('POST','/auth/v1/token',{body:{grantType:'authorization_code',clientId:secret.clientId,clientSecret:secret.clientSecret,code,state:st}});
+    const u=await call('GET','/open/v1/users/me',{token:t.accessToken});
+    const dup=state.players.find(x=>x.id!==id&&x.channelId===u.channelId);
+    if(dup)return say(`이 계정은 이미 '${dup.name}' 자리에 연결돼 있어요. 본인 계정으로 로그인해서 승인해야 해요.`);
+    if(!state.players.includes(p))return;
+    delete secret.nonce[id];await keep(id,t);
+    p.channelId=u.channelId;p.name=u.channelName||p.name;p.image='';
+    try{const c=await call('GET','/open/v1/channels?channelIds='+encodeURIComponent(u.channelId),{client:true});p.image=c.data?.[0]?.channelImageUrl||''}catch{}
+    save();draw();connect(id);say(p.name+' 채널을 연결했어요.');
+  }catch(e){say('연결 실패: '+e.message)}
+}
+new BroadcastChannel('rank-auth').onmessage=e=>{if(active)accept(e.data.code,e.data.state)};
+function paste(text){
+  let q;try{q=new URL(text.trim()).searchParams}catch{}
+  if(!q?.get('code'))return say('code=가 들어 있는 주소 전체를 붙여넣어 주세요.');
+  accept(q.get('code'),q.get('state'));
+}
+// ---- live donation sockets (Socket.IO v2 wire format)
+function drop(id){const c=conns[id];if(!c)return;c.dead=true;cancel(c.ping);cancel(c.retry);cancel(c.guard);try{c.ws?.close()}catch{}delete conns[id]}
+async function connect(id,tries=0){
+  drop(id);if(!active||!secret.tokens[id])return;
+  const c=conns[id]={st:'연결 중',cls:''};drawStatus();
+  const fail=(why,reauth)=>{
+    if(c.dead)return;c.dead=true;cancel(c.ping);cancel(c.guard);try{c.ws?.close()}catch{}
+    c.cls='err';c.st=reauth?'승인 만료, 다시 연결해 주세요':'끊김, 재연결 중 ('+why+')';drawStatus();
+    if(!reauth)c.retry=later(Math.min(30000,2000*2**tries),()=>connect(id,tries+1));
+  };
+  c.guard=later(25000,()=>fail('응답 없음'));
+  try{
+    const s=await userCall(id,'GET','/open/v1/sessions/auth');if(c.dead)return;
+    const u=new URL(s.url);u.protocol='wss:';u.pathname='/socket.io/';u.searchParams.set('EIO','3');u.searchParams.set('transport','websocket');
+    const ws=c.ws=new WebSocket(u);let every=25000,pong=Date.now();
+    const beat=()=>{if(c.dead)return;if(Date.now()-pong>every*2+20000)return fail('응답 없음');if(ws.readyState===1)ws.send('2');c.ping=later(every,beat)};
+    ws.onclose=()=>fail('연결 종료');
+    ws.onmessage=async m=>{
+      if(c.dead||typeof m.data!=='string')return;pong=Date.now();const d=m.data;
+      if(d[0]==='0'){every=JSON.parse(d.slice(1)).pingInterval||25000;c.ping=later(every,beat);return}
+      if(d==='2'){ws.send('3');return}
+      if(!d.startsWith('42'))return;
+      let[ev,b]=JSON.parse(d.slice(d.indexOf('[')));if(typeof b==='string')b=JSON.parse(b);
+      if(ev==='SYSTEM'&&b.type==='connected'){
+        try{await userCall(id,'POST','/open/v1/sessions/events/subscribe/donation?sessionKey='+encodeURIComponent(b.data.sessionKey),{sessionKey:b.data.sessionKey})}
+        catch(e){fail(e.status===403?'후원 조회 권한 없음':e.message,e.reauth)}
+      }else if(ev==='SYSTEM'&&b.type==='subscribed'){cancel(c.guard);tries=0;c.st='후원 수신 중';c.cls='on';drawStatus()}
+      else if(ev==='SYSTEM'&&b.type==='revoked')fail('권한 해제됨',true);
+      else if(ev==='DONATION'){const n=Number(String(b.payAmount).replace(/,/g,''));if(n>0)add(id,n,b.donatorNickname||'익명')}
+    };
+  }catch(e){fail(e.message,e.reauth)}
+}
+// ---- scoring
+function add(id,n,who,force){
+  const p=state.players.find(p=>p.id===id);if(!p)return;
+  const counted=force||state.phase==='running';
+  if(counted)p.total=Math.max(0,p.total+n);
+  state.log.unshift({t:Date.now(),text:`${p.name} ${n>0?'+':''}${won(n)} (${who})${counted?'':' - 집계 중이 아니라 제외'}`});state.log.length=Math.min(state.log.length,60);
+  save();draw();
+}
+function phase(x){
+  state.phase=x;save();draw();
+}
+// ---- ui
+const blank=i=>({id:rid(),name:'참가자 '+(i+1),color:COLORS[i%COLORS.length],total:0,channelId:'',image:''});
+function btn(t,fn,c=''){const b=document.createElement('button');b.textContent=t;b.className=c;b.onclick=fn;return b}
+function inp(ph,w){const i=document.createElement('input');i.placeholder=ph;i.setAttribute('aria-label',ph);if(w)i.style.width=w;return i}
+const picUrl=p=>[p.custom,p.image].find(u=>/^(https:\/\/[^"\\\s]+|data:image\/(webp|png|jpeg);base64,[A-Za-z0-9+\/=]+)$/.test(u||''))||'';
+async function setPhoto(p,file){
+  try{
+    const im=await createImageBitmap(file),n=160,c=document.createElement('canvas'),k=Math.min(im.width,im.height);c.width=c.height=n;
+    const x=c.getContext('2d');x.imageSmoothingQuality='high';x.drawImage(im,(im.width-k)/2,(im.height-k)/2,k,k,0,0,n,n);
+    p.custom=c.toDataURL('image/webp',.9);save();draw();say(p.name+' 프로필 사진을 바꿨어요.');
+  }catch{say('이 파일은 열 수 없어요. PNG, JPG, WEBP 사진을 골라 주세요.')}
+}
+let built='';
+function draw(){
+  const key=state.players.map(p=>p.id+!!p.channelId).join();
+  if(key!==built){built=key;$('players').replaceChildren(...state.players.map(p=>{
+    const d=document.createElement('div');d.className='p';d.dataset.id=p.id;
+    const a=document.createElement('div'),b=document.createElement('div');a.className=b.className='bar';
+    const name=inp('이름','150px');name.className='nm';name.maxLength=16;name.oninput=()=>{p.name=name.value;save()};
+    const st=document.createElement('span');st.className='st';const tot=document.createElement('span');tot.className='tot';
+    const n=inp('금액 보정','110px');n.type='number';n.min=0;const adj=s=>()=>{const v=Math.floor(Number(n.value));if(v>0){add(p.id,s*v,'직접 보정',true);n.value=''}};
+    const sp=document.createElement('span');sp.style.flex='1 1 0';
+    const file=document.createElement('input');file.type='file';file.accept='image/*';file.hidden=true;file.onchange=()=>{if(file.files[0])setPhoto(p,file.files[0]);file.value=''};
+    const pf=btn('',()=>file.click(),'pf');pf.title='프로필 사진 변경';pf.setAttribute('aria-label','프로필 사진 변경');
+    const ch=btn('사진 변경',()=>file.click()),un=btn('원래 사진',()=>{p.custom='';save();draw()},'un');
+    a.append(pf,file,name,ch,un,st,sp,tot,n,btn('더하기',adj(1)),btn('빼기',adj(-1)));
+    const box=inp('승인 후 주소창의 주소 붙여넣기');box.classList.add('grow');
+    b.append(btn('승인 링크 복사',async()=>{const l=link(p);if(!l)return;try{await navigator.clipboard.writeText(l);say('복사했어요. '+p.name+' 님에게 보내 주세요.')}catch{prompt('이 링크를 복사해 주세요',l)}}),
+      btn('내 계정으로 승인',()=>{const l=link(p);if(l)open(l)}),box,btn('연결',()=>{paste(box.value);box.value=''}));
+    const del=btn('삭제',()=>{if(del.textContent==='삭제'){del.textContent='정말 삭제';setTimeout(()=>del.textContent='삭제',3000);return}
+      drop(p.id);delete secret.tokens[p.id];delete secret.nonce[p.id];state.players=state.players.filter(x=>x!==p);save();save('secret');draw()},'bad');b.append(del);
+    d.append(a,b);return d}))}
+  for(const p of state.players){const d=document.querySelector(`[data-id="${p.id}"]`),i=d.querySelector('.nm');if(document.activeElement!==i)i.value=p.name;
+    const f=d.querySelector('.pf'),u=picUrl(p);f.style.backgroundImage=u?`url("${u}")`:'';f.style.backgroundColor=p.color;f.textContent=u?'':[...p.name][0]||'?';d.querySelector('.un').hidden=!p.custom;d.querySelector('.tot').textContent=won(p.total)}
+  $('phase').textContent={ready:'대기 중',running:'집계 중',paused:'일시정지',ended:'종료됨'}[state.phase];
+  $('start').textContent=state.phase==='paused'?'이어서 집계':state.phase==='ended'?'다시 집계':'집계 시작';
+  $('start').disabled=state.phase==='running';$('pause').disabled=state.phase!=='running';$('end').disabled=!['running','paused'].includes(state.phase);$('add').disabled=state.players.length>=8;
+  const r=state.players.map(p=>p.total).sort((a,b)=>b-a),g=state.gap??100000,df=r[0]-r[1],cl=r[1]>0&&g>0&&df<g;
+  $('gapinfo').textContent=r[1]>0?(df?'1등과 2등 차이 '+won(df)+'원':'1등 동점')+(cl?' (접전!)':''):'';$('gapinfo').style.color=cl?'#f5c518':'';
+  $('log').replaceChildren(...state.log.map(l=>{const x=document.createElement('div');x.textContent=new Date(l.t).toLocaleTimeString('ko-KR')+'  '+l.text;return x}));
+  drawStatus();
+}
+function drawStatus(){for(const p of state.players){const e=document.querySelector(`[data-id="${p.id}"] .st`);if(!e)continue;const c=conns[p.id];e.textContent=c?c.st:'치지직 연결 안 됨';e.className='st '+(c?.cls||'')}}
+$('start').onclick=()=>phase('running');$('pause').onclick=()=>phase('paused');$('end').onclick=()=>phase('ended');
+$('reset').onclick=()=>{const b=$('reset');if(!b.dataset.ok){b.dataset.ok=1;b.textContent='한 번 더 누르면 초기화';setTimeout(()=>{delete b.dataset.ok;b.textContent='0으로 초기화'},3000);return}
+  for(const p of state.players)p.total=0;state.phase='ready';state.log=[];save();draw()};
+$('add').onclick=()=>{state.players.push(blank(state.players.length));save();draw()};
+$('test').onclick=()=>{const p=state.players[Math.floor(Math.random()*state.players.length)];if(p)add(p.id,1000*(1+Math.floor(Math.random()*10)),'테스트',true)};
+$('title').oninput=()=>{state.title=$('title').value;save()};$('showPic').onchange=()=>{state.showPic=$('showPic').checked;save()};$('showAmount').onchange=()=>{state.showAmount=$('showAmount').checked;save()};
+$('gap').onchange=()=>{state.gap=Math.max(0,Math.floor(Number($('gap').value)||0));$('gap').value=state.gap;save();draw()};
+let shareUrl='',shareBusy=false;
+async function share(method,action){
+  let j;try{const r=await fetch('/api/share',{method,headers:{...API,...(action?{'X-Action':action}:{})}});j=await r.json()}catch{j={state:'idle'}}
+  shareUrl=j.state==='ready'?j.url:'';shareBusy=['downloading','starting'].includes(j.state);
+  $('sharest').textContent={idle:'',downloading:'공유 프로그램 내려받는 중 (1분쯤 걸릴 수 있어요)',starting:'링크 만드는 중',error:'링크를 만들지 못했어요. 인터넷 연결이나 백신 차단을 확인하고 다시 눌러 주세요.',ready:shareUrl}[j.state]||'';
+  $('sharest').className='st '+({ready:'on',error:'err'}[j.state]||'');
+  $('share').hidden=!!shareUrl;$('share').disabled=shareBusy;$('sharecopy').hidden=$('sharestop').hidden=!shareUrl;
+}
+(function watch(){later(shareBusy?1000:5000,async()=>{await share('GET');watch()})})();share('GET');
+$('share').onclick=async()=>{await share('POST','start');for(let i=0;i<300&&shareBusy;i++){await sleep(1000);await share('GET')}};
+$('sharestop').onclick=()=>share('POST','stop');
+$('sharecopy').onclick=async()=>{try{await navigator.clipboard.writeText(shareUrl);say('공유 링크를 복사했어요.')}catch{prompt('이 링크를 복사해 주세요',shareUrl)}};
+$('saveapp').onclick=async()=>{secret.clientId=$('cid').value.trim();secret.clientSecret=$('csec').value.trim();await save('secret');say('앱 설정을 저장했어요.')};
+// ---- only one control window may count
+async function boot(){
+  state=await load('state')||{title:'후원 1등 벌칙',phase:'ready',showAmount:false,log:[],players:[0,1,2,3,4].map(blank)};
+  secret=await load('secret')||{clientId:'',clientSecret:'',tokens:{},nonce:{}};
+  active=true;$('lock').hidden=true;$('title').value=state.title;$('gap').value=state.gap??100000;$('showAmount').checked=state.showAmount;$('showPic').checked=!!state.showPic;$('cid').value=secret.clientId;$('csec').value=secret.clientSecret;
+  $('app').open=!secret.clientId;built='';draw();save();state.players.forEach(p=>connect(p.id));
+}
+let taking=false;
+async function lease(){
+  try{
+    const l=await load('lease'),other=l&&l.id!==me&&Date.now()-l.ts<6000;
+    if(other&&!taking){if(active){active=false;Object.keys(conns).forEach(drop)}$('lock').hidden=false}
+    else{await put('lease',{id:me,ts:Date.now()});if(taking){taking=false;await sleep(2500)}if(!active)await boot()}
+  }catch{say('포트 도우미가 꺼져 있으면 집계가 저장되지 않아요.')}
+  later(500,lease);
+}
+$('take').onclick=()=>{taking=true};
+addEventListener('pagehide',()=>{if(active)put('lease',{id:'',ts:0},true).catch(()=>{})});
+$('redir').textContent=REDIR;$('ov').textContent=location.origin+'/overlay';lease();
+</script></body></html>

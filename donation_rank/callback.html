@@ -1,0 +1,8 @@
+<!DOCTYPE html><html lang="ko"><meta charset="utf-8"><title>치지직 연결</title>
+<body style="font:17px/1.7 'Malgun Gothic',sans-serif;background:#16151a;color:#f3efe6;display:grid;place-items:center;height:100vh;margin:0">
+<p id="m">연결 정보를 조작 화면으로 보냈어요. 이 창은 닫아도 됩니다.</p>
+<script>
+const q=new URLSearchParams(location.search);
+if(q.get('code')) new BroadcastChannel('rank-auth').postMessage({code:q.get('code'),state:q.get('state')});
+else document.getElementById('m').textContent='승인 코드가 없어요. 연결 링크를 다시 열어 주세요.';
+</script></body></html>

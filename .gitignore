@@ -3,3 +3,4 @@ dist/
 *.spec
 __pycache__/
 port_helper_settings.json
+donation_rank_data/

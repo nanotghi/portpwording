@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>후원 순위 오버레이</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR:wght@600;700&display=swap">
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{background:transparent;overflow:hidden}
+body{width:460px;padding:12px;color:#fff;font-family:'IBM Plex Sans KR','Malgun Gothic',sans-serif;font-weight:700;text-shadow:0 2px 3px rgba(0,0,0,.55)}
+header,.row,#close{background:rgba(20,26,25,.94);border:2px solid #39433f;border-radius:14px;box-shadow:0 3px 8px rgba(0,0,0,.3)}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;height:46px;padding:0 16px;margin-bottom:8px}
+h1{font-size:21px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#clock{font-size:20px;color:#ffcf40;font-variant-numeric:tabular-nums;white-space:nowrap}
+#rows{position:relative;transition:height .5s}
+.row{position:absolute;left:0;right:0;height:60px;padding:7px 16px 0;transition:transform .6s cubic-bezier(.2,.8,.2,1),height .5s,border-color .4s,opacity .5s;overflow:hidden}
+.top{display:flex;align-items:center;gap:10px;height:42px}
+.pic{width:38px;height:38px;border-radius:50%;flex:none;display:grid;place-items:center;font-size:18px;color:#17151b;text-shadow:none;background-size:cover;background-position:center}
+.name{flex:1;min-width:0;font-size:22px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.amt{font-size:18px;color:#ffcf40;font-variant-numeric:tabular-nums;white-space:nowrap}
+.rank{font-size:34px;line-height:1;white-space:nowrap}.rank small{font-size:19px;margin-left:2px}
+.tag{display:none;width:max-content;margin-top:3px;padding:2px 12px;border-radius:12px;background:#39413f;color:#ffcf40;font-size:16px;line-height:22px}
+.plus{position:absolute;right:16px;top:1px;font-size:13px;color:#ffcf40;opacity:0}
+.plus.go{animation:up 1.6s}
+@keyframes up{0%{opacity:0;transform:translateY(8px)}15%,70%{opacity:1;transform:none}100%{opacity:0;transform:translateY(-6px)}}
+.first{height:92px;border-color:#ffb83d;z-index:2}.first .tag{display:block}.first .rank{color:#ffcf40}
+.ended .row:not(.first){opacity:.5}
+.ended .first .tag{background:#ffcf40;color:#17201d;text-shadow:none}
+#close{display:none;height:42px;line-height:38px;text-align:center;font-size:18px;color:#ffcf40}
+#close.on{display:block;animation:hit .5s 3}
+@keyframes hit{50%{background:#ffcf40;color:#17201d}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style></head><body>
+<header><h1 id="title"></h1><span id="clock"></span></header><div id="rows"></div><div id="close"></div>
+<script>
+const $=id=>document.getElementById(id), els=new Map(), won=n=>Math.round(n).toLocaleString('ko-KR');
+let state=null;
+function make(p){
+  const e=document.createElement('div');e.className='row';
+  e.innerHTML='<div class="top"><div class="pic"></div><div class="name"></div><div class="amt"></div><div class="rank"></div></div><div class="tag"></div><div class="plus"></div>';
+  const o={e,total:p.total,shown:p.total};for(const k of['rank','pic','name','tag','amt','plus'])o[k]=e.querySelector('.'+k);
+  $('rows').append(e);els.set(p.id,o);return o;
+}
+function render(s){
+  $('title').textContent=s.title;document.body.classList.toggle('ended',s.phase==='ended');
+  const ps=s.players.map((p,i)=>({...p,i})).sort((a,b)=>b.total-a.total||a.i-b.i);
+  const top=ps.length?ps[0].total:0, tie=ps.filter(p=>p.total===top).length>1;
+  let y=0;
+  for(const p of ps){
+    const o=els.get(p.id)||make(p), first=top>0&&p.total===top;
+    o.e.classList.toggle('first',first);o.e.style.transform=`translateY(${y}px)`;y+=first?100:68;
+    o.rank.textContent=p.total>0?1+ps.filter(x=>x.total>p.total).length:'-';
+    if(p.total>0){const u=document.createElement('small');u.textContent='위';o.rank.append(u)}
+    o.name.textContent=p.name;
+    o.tag.textContent=s.phase==='ended'?(tie?'공동 1등, 벌칙 확정':'벌칙 확정'):(tie?'공동 1등, 벌칙 위기':'벌칙 위기');
+    const u=picUrl(p),img=u?`url("${u}")`:'';
+    o.pic.style.display=s.showPic?'':'none';o.pic.style.backgroundImage=img;o.pic.style.backgroundColor=p.color;o.pic.textContent=img?'':[...p.name][0]||'?';
+    o.amt.style.display=s.showAmount?'':'none';
+    if(p.total>o.total&&s.showAmount){o.plus.textContent='+'+won(p.total-o.total);o.plus.classList.remove('go');void o.plus.offsetWidth;o.plus.classList.add('go')}
+    if(p.total!==o.total||!o.amt.textContent)tween(o,p.total);
+    o.total=p.total;
+  }
+  for(const[id,o]of els)if(!ps.some(p=>p.id===id)){o.e.remove();els.delete(id)}
+  $('rows').style.height=y+'px';
+  const g=s.gap, close=s.close;
+  if(close)$('close').textContent='접전! 1등과 2등 차이 '+gapText(g)+' 미만';
+  $('close').classList.toggle('on',close);
+}
+const gapText=g=>g%10000?g.toLocaleString('ko-KR')+'원':(g/10000).toLocaleString('ko-KR')+'만원';
+const picUrl=p=>[p.custom,p.image].find(u=>/^(https:\/\/[^"\\\s]+|data:image\/(webp|png|jpeg);base64,[A-Za-z0-9+\/=]+)$/.test(u||''))||'';
+function tween(o,to){
+  const from=o.shown,t0=performance.now(),k=o.k=Symbol();
+  (function f(t){if(o.k!==k)return;const x=Math.min(1,Math.max(0,(t-t0)/700));o.shown=from+(to-from)*(1-(1-x)**3);o.amt.textContent=won(o.shown);if(x<1)requestAnimationFrame(f)})(t0);
+}
+function clock(){
+  if(!state)return;let t='';
+  if(state.phase==='ended')t='종료';
+  else if(state.phase==='paused')t='일시정지';
+  $('clock').textContent=t;
+}
+let last='';
+async function poll(){
+  try{const r=await fetch('/api/public',{headers:{'X-Local':'1'}});const t=await r.text();if(t!==last&&r.ok){const s=JSON.parse(t);if(s){last=t;state=s;render(s)}}}catch{}
+  clock();setTimeout(poll,location.hostname==='localhost'?500:1000);
+}
+poll();
+</script></body></html>
