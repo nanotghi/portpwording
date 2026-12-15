@@ -180,7 +180,7 @@ function draw(){
     a.append(pf,file,name,ch,un,st,sp,tot,n,btn('더하기',adj(1)),btn('빼기',adj(-1)));
     const box=inp('승인 후 주소창의 주소 붙여넣기');box.classList.add('grow');
     b.append(btn('승인 링크 복사',async()=>{const l=link(p);if(!l)return;try{await navigator.clipboard.writeText(l);say('복사했어요. '+p.name+' 님에게 보내 주세요.')}catch{prompt('이 링크를 복사해 주세요',l)}}),
-      btn('내 계정으로 승인',()=>{const l=link(p);if(l)open(l)}),box,btn('연결',()=>{paste(box.value);box.value=''}));
+      btn('내 계정으로 승인',()=>{const l=link(p);if(l)open(l,'chzzk-login','width=520,height=760')}),box,btn('연결',()=>{paste(box.value);box.value=''}));
     const del=btn('삭제',()=>{if(del.textContent==='삭제'){del.textContent='정말 삭제';setTimeout(()=>del.textContent='삭제',3000);return}
       drop(p.id);delete secret.tokens[p.id];delete secret.nonce[p.id];state.players=state.players.filter(x=>x!==p);save();save('secret');draw()},'bad');b.append(del);
     d.append(a,b);return d}))}

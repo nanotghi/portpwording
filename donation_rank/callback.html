@@ -3,6 +3,6 @@
 <p id="m">연결 정보를 조작 화면으로 보냈어요. 이 창은 닫아도 됩니다.</p>
 <script>
 const q=new URLSearchParams(location.search);
-if(q.get('code')) new BroadcastChannel('rank-auth').postMessage({code:q.get('code'),state:q.get('state')});
+if(q.get('code')){new BroadcastChannel('rank-auth').postMessage({code:q.get('code'),state:q.get('state')});setTimeout(()=>window.close(),1200)}
 else document.getElementById('m').textContent='승인 코드가 없어요. 연결 링크를 다시 열어 주세요.';
 </script></body></html>

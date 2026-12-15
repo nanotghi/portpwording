@@ -1392,7 +1392,12 @@ def watchdog(server):
 
 def main():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    url = f"http://127.0.0.1:{server.server_port}/"
+    url = f"http://localhost:{server.server_port}/"
+    try:  # 브라우저가 localhost 를 IPv6(::1)로 찾는 경우
+        s6 = _Srv6(("::1", server.server_port), Handler)
+        threading.Thread(target=s6.serve_forever, daemon=True).start()
+    except OSError:
+        pass
     try:
         print(f"{APP_NAME} 실행 중: {url}\n브라우저 창을 닫으면 1분 뒤 자동으로 종료됩니다.")
     except Exception:
@@ -1508,6 +1513,9 @@ td .x{margin-left:4px}
 .toggle i{width:42px;height:24px;border-radius:12px;background:#3a3f48;position:relative;transition:.2s}
 .toggle i::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:.2s}
 .toggle.on{color:#9fe39f}.toggle.on i{background:var(--green)}.toggle.on i::after{left:21px}
+.wrap{transition:max-width .2s}body.wide .wrap{max-width:1200px}
+.rkframe{padding:0;overflow:hidden}
+#rkFrame{width:100%;height:max(720px,calc(100vh - 140px));border:0;display:block;background:#16151a}
 @media(max-width:620px){.grid{grid-template-columns:repeat(2,1fr)}.three{grid-template-columns:1fr}.body{padding-left:16px}}
 </style></head><body><div class="wrap">
 <header><div class="logo"></div><div><h1>마인크래프트 포트 도우미</h1><p>페이퍼 서버를 친구들에게 여는 과정을 하나씩 같이 해요</p></div></header>
@@ -1646,7 +1654,7 @@ td .x{margin-left:4px}
     <input id="czUrl" readonly style="width:100%;font-family:Consolas,monospace;font-size:12px">
     <div class="row" style="margin:8px 0 0"><button class="btn primary sm" id="czOpen">이 PC에서 열기</button><button class="btn sm" id="czCopyUrl">주소 복사 (다른 사람에게 보내기)</button></div>
    </div>
-   <div class="tip"><b>서버 PC의 스트리머</b>: "이 PC에서 열기" → 치지직 로그인 → 권한 허용. 끝나면 자동으로 연결돼요.<br>
+   <div class="tip"><b>서버 PC의 스트리머</b>: "이 PC에서 열기" → 작은 로그인 창에서 치지직 로그인 → 권한 허용. 연결되면 그 작은 창은 닫아도 돼요.<br>
    <b>다른 PC의 스트리머</b>: 주소를 복사해서 보내 주세요. 그 사람이 로그인하고 권한을 허용하면 "연결할 수 없음" 페이지가 떠도 괜찮아요.
    그 페이지의 <b>주소창 주소 전체</b>를 받아서 아래에 붙여 넣으세요.</div>
    <div class="row" style="margin-top:10px"><input id="czCode" class="path" placeholder="http://localhost:8080/callback?code=... 주소 전체 붙여넣기"><button class="btn primary" id="czCodeGo">로그인 마무리</button></div>
@@ -1671,18 +1679,22 @@ td .x{margin-left:4px}
   <label class="chk"><input type="checkbox" id="rkAuto"> 이 프로그램을 켜면 후원 순위도 자동으로 켜기</label>
  </div>
 
+ <div class="card rkframe">
+  <div id="rkOff" class="empty" style="padding:40px 10px">후원 순위가 꺼져 있어요. 위의 <b>켜기</b>를 누르면 조작 화면이 여기에 나와요.</div>
+  <iframe id="rkFrame" title="후원 순위 조작 화면" allow="clipboard-write; clipboard-read" style="display:none"></iframe>
+ </div>
+
  <div class="card">
-  <h2>바로가기</h2>
-  <div class="row"><button class="btn primary" id="rkOpen">조작 화면 열기</button><span class="hint">앱 설정, 참가자 연결, 집계 시작·종료는 조작 화면에서 해요.</span></div>
-  <div class="row" style="margin-top:6px"><label style="min-width:118px">내 OBS 브라우저 소스</label><input id="rkObs" readonly value="http://localhost:8791/overlay" style="flex:1;font-family:Consolas,monospace"><button class="btn sm" data-copy="rkObs">복사</button></div>
-  <div class="tip">너비 460, 높이 600으로 넣어 주세요. 다른 참가자용 링크는 조작 화면의 <b>"공유 링크 만들기"</b>로 만들어요. (켤 때마다 바뀌어요)</div>
+  <h2>OBS 주소</h2>
+  <div class="row"><label style="min-width:118px">내 OBS 브라우저 소스</label><input id="rkObs" readonly value="http://localhost:8791/overlay" style="flex:1;font-family:Consolas,monospace"><button class="btn sm" data-copy="rkObs">복사</button></div>
+  <div class="tip">너비 460, 높이 600으로 넣어 주세요. 다른 참가자용 링크는 위 조작 화면의 <b>"공유 링크 만들기"</b>로 만들어요. (켤 때마다 바뀌어요)</div>
   <div class="row" id="rkShareRow" style="margin-top:6px;display:none"><label style="min-width:118px">공유 링크</label><input id="rkShare" readonly style="flex:1;font-family:Consolas,monospace"><button class="btn sm" data-copy="rkShare">복사</button></div>
  </div>
 
  <div class="card">
   <h2>처음 한 번만</h2>
   <div class="tip" style="margin-top:0">1. 치지직 Developers에서 앱을 만들고 <b>로그인 리디렉션 URL</b>을 <code>http://localhost:8791/callback</code> 으로, 권한은 <b>유저 정보 조회 · 후원 조회</b>로 해 주세요.<br>
-  2. 조작 화면의 "치지직 앱 설정"에 Client ID / Secret을 넣고, 참가자마다 "승인 링크 복사"로 승인을 받아요.<br>
+  2. 위 조작 화면의 "치지직 앱 설정"에 Client ID / Secret을 넣고, 참가자마다 "승인 링크 복사"로 승인을 받아요.<br>
   3. 참가자에게는 아래 안내문을 같이 보내 주세요.</div>
   <div class="row" style="margin-top:10px"><button class="btn sm" id="rkGuide">참가자 안내문 복사</button>
    <button class="btn sm" id="rkImport">예전 start.bat 폴더에서 설정 가져오기</button></div>
@@ -1690,11 +1702,11 @@ td .x{margin-left:4px}
 
  <div class="card">
   <h2>알아둘 점</h2>
-  <div class="tip" style="margin-top:0">• 조작 화면 창과 이 프로그램이 켜져 있는 동안의 후원만 집계돼요. 빠진 금액은 조작 화면의 "금액 보정"으로 더해 주세요.<br>
+  <div class="tip" style="margin-top:0">• 이 프로그램이 켜져 있는 동안의 후원만 집계돼요. 빠진 금액은 조작 화면의 "금액 보정"으로 더해 주세요.<br>
   • 투네이션 같은 외부 후원, 치지직 미션 후원은 자동으로 안 잡힐 수 있어요.<br>
   • 조작 화면에는 실제 금액이 보여요. 방송 화면에 잡히지 않게 해 주세요.<br>
   • 치지직 앱 비밀키와 참가자 연결 정보는 이 프로그램 옆 <code>donation_rank_data</code> 폴더에 저장돼요. 다른 사람에게 보내지 마세요.<br>
-  • 조작 화면이나 OBS 오버레이가 열려 있으면, 이 화면을 닫아도 프로그램은 계속 켜져 있어요.</div>
+  • 조작 화면은 이 탭 안에서 돌아가요. 다른 탭을 보고 있어도 집계는 계속되지만, <b>이 프로그램 창(브라우저 탭)을 닫으면 집계가 멈춰요.</b></div>
  </div>
 </div>
 
@@ -1752,7 +1764,7 @@ document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{
   if(b.dataset.tab==="manual") refresh();
   if(b.dataset.tab==="players") loadPlayers();
   if(b.dataset.tab==="chzzk") cz("status",{},true);
-  rkWatch(b.dataset.tab==="rank"); if(b.dataset.tab==="rank") rk("status",{},true);
+  rkWatch(b.dataset.tab==="rank"); document.body.classList.toggle("wide",b.dataset.tab==="rank"); if(b.dataset.tab==="rank") rk("status",{},true);
 });
 
 /* ---------- 상태 ---------- */
@@ -2083,7 +2095,7 @@ withBtn("czLogin",async()=>{
   $("czLoginBox").style.display="block"; czStartWait(name);
 });
 $("czName").onkeydown=e=>{if(e.key==="Enter")$("czLogin").click()};
-$("czOpen").onclick=()=>window.open($("czUrl").value,"_blank");
+$("czOpen").onclick=()=>window.open($("czUrl").value,"chzzk-login","width=520,height=760");
 $("czCopyUrl").onclick=async()=>{try{await navigator.clipboard.writeText($("czUrl").value);log("로그인 주소를 복사했어요. 그 스트리머에게 보내 주세요.","ok")}catch(e){$("czUrl").select()}};
 withBtn("czCodeGo",async()=>{
   const name=$("czLoginName").textContent||$("czName").value.trim(), url=$("czCode").value.trim();
@@ -2120,15 +2132,17 @@ function rkShow(d){
   const s=$("rkState");
   if(d.running){s.className="msg ok";s.innerHTML="🟢 켜져 있어요. "+(d.has_setup?"":"<b>처음이면 조작 화면에서 치지직 앱 설정부터 해 주세요.</b>")}
   else{s.className="msg run";s.textContent="⚪ 꺼져 있어요. '켜기'를 누르면 조작 화면과 OBS 오버레이를 쓸 수 있어요."}
-  $("rkStart").disabled=d.running; $("rkStop").disabled=!d.running; $("rkOpen").disabled=!d.running;
+  $("rkStart").disabled=d.running; $("rkStop").disabled=!d.running;
+  const f=$("rkFrame");
+  if(d.running&&!f.dataset.on){f.dataset.on="1";f.src="http://localhost:8791/";f.style.display="block";$("rkOff").style.display="none"}
+  if(!d.running&&f.dataset.on){delete f.dataset.on;f.src="about:blank";f.style.display="none";$("rkOff").style.display="block"}
   $("rkAuto").checked=!!d.auto;
   const sh=d.share||{};
   if(sh.state==="ready"){$("rkShare").value=sh.url;$("rkShareRow").style.display="flex"}else $("rkShareRow").style.display="none";
 }
 async function rk(action,extra,quiet){const d=await api("rank",Object.assign({action},extra||{}),quiet);rkShow(d);return d}
-withBtn("rkStart",async()=>{const d=await rk("start");if(d.running) window.open("http://localhost:8791/","_blank")});
+withBtn("rkStart",()=>rk("start"));
 withBtn("rkStop",async()=>{if(!confirm("후원 순위를 끌까요? 끄는 동안 들어온 후원은 집계되지 않아요."))return;await rk("stop")});
-$("rkOpen").onclick=()=>window.open("http://localhost:8791/","_blank");
 $("rkAuto").onchange=()=>rk("auto",{value:$("rkAuto").checked},true);
 document.querySelectorAll("[data-copy]").forEach(b=>b.onclick=async()=>{const v=$(b.dataset.copy).value;try{await navigator.clipboard.writeText(v);log("복사했어요: "+v,"ok")}catch(e){$(b.dataset.copy).select()}});
 $("rkGuide").onclick=async()=>{try{await navigator.clipboard.writeText(RANK_GUIDE);log("참가자 안내문을 복사했어요. 승인 링크와 같이 보내 주세요.","ok")}catch(e){log("복사하지 못했어요.","bad")}};
@@ -2171,6 +2185,7 @@ $("refresh").onclick=refresh; $("rediscover").onclick=async()=>{await discover()
 setInterval(()=>api("ping",{},true).catch(()=>{}),15000);
 
 /* ---------- 시작 ---------- */
+rk("status",{},true);
 setPreset(preset); openStep(1);
 discover().then(()=>{
   if($("folder").value){ if(CFG.auto_start) autoRun(); else check1(); }
