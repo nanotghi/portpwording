@@ -4,6 +4,9 @@
 실행하면 브라우저에 화면이 열립니다.
 
 ## 다운로드
+> **"스마트 앱 컨트롤이 … 앱을 차단했습니다"** 가 뜨면 exe 대신 **파이썬 버전**(`MinecraftPortHelper-Python`)을 쓰세요.
+> 파이썬(python.org)을 설치한 뒤 `MinecraftPortHelper.pyw`를 더블클릭하면 됩니다. 자세한 내용은 압축 안의 `실행방법.txt`.
+
 - **Actions** 탭 → 가장 최근 "Build EXE" 실행 → 아래쪽 **Artifacts**에서 `MinecraftPortHelper` 받기
 - 또는 **Releases**에서 `MinecraftPortHelper.exe` 받기 (`v` 로 시작하는 태그를 만들면 자동으로 붙음)
 

@@ -2193,5 +2193,27 @@ discover().then(()=>{
 </script></body></html>"""
 
 
+def _show_error(msg):
+    # .pyw(검은 창 없음)로 실행하면 오류가 안 보이니 파일과 알림 창으로 알려 준다
+    try:
+        with open(os.path.join(base_dir(), "오류기록.txt"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("[%Y-%m-%d %H:%M:%S]\n") + msg + "\n\n")
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, msg[-1500:], APP_NAME + " - 오류", 0x10)
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
-    main()
+    if sys.version_info < (3, 9):
+        _show_error(f"파이썬 3.9 이상이 필요해요. 지금 버전: {sys.version.split()[0]}\npython.org에서 최신 파이썬을 설치해 주세요.")
+        sys.exit(1)
+    try:
+        main()
+    except Exception:
+        import traceback
+        _show_error("프로그램을 실행하지 못했어요. 이 내용을 캡처해서 물어봐 주세요.\n\n" + traceback.format_exc())

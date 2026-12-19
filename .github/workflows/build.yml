@@ -31,8 +31,27 @@ jobs:
           name: MinecraftPortHelper
           path: dist/MinecraftPortHelper.exe
 
+      - name: Make Python package (스마트 앱 컨트롤용)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force pyapp | Out-Null
+          Copy-Item MinecraftPortHelper_Web.py pyapp/MinecraftPortHelper.pyw
+          Copy-Item -Recurse donation_rank pyapp/donation_rank
+          Copy-Item python_package/*.txt pyapp/
+          python -m py_compile pyapp/MinecraftPortHelper.pyw
+          Remove-Item -Recurse -Force pyapp/__pycache__ -ErrorAction SilentlyContinue
+          Compress-Archive -Path pyapp/* -DestinationPath MinecraftPortHelper-Python.zip
+
+      - name: Upload Python package (Actions 결과물)
+        uses: actions/upload-artifact@v4
+        with:
+          name: MinecraftPortHelper-Python
+          path: pyapp/
+
       - name: Attach to Release (v 태그를 붙였을 때만)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/MinecraftPortHelper.exe
+          files: |
+            dist/MinecraftPortHelper.exe
+            MinecraftPortHelper-Python.zip
